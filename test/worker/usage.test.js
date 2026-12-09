@@ -140,6 +140,14 @@ describe("usage", () => {
     expect(await stored()).toEqual([]);
   });
 
+  it("refuses an hour from the future, so the page's newest hour can't run ahead of the real one", async () => {
+    expect((await push({ buckets: [bucket(hour(Date.now() + 86_400_000), "vega", 1)] })).status).toBe(400);
+    expect(await stored()).toEqual([]);
+    const res = await read(homeDay(Date.now()).slice(0, 7));
+    expect(res.status).toBe(200);
+    expect(res.json.totals).toEqual({});
+  });
+
   it("answers 403 for no token, a forged one or another app's, and stores nothing", async () => {
     const body = { buckets: [bucket("2026-10-14T15", "vega", 1)] };
     for (const token of [null, "", "not.a.jwt", await sign(OTHER_AUD), await sign(env.INGEST_AUD, { iss: "https://evil.cloudflareaccess.com" }), await sign(env.INGEST_AUD, { exp: 1 })]) {
@@ -219,6 +227,13 @@ describe("usage", () => {
     }
     expect((await pushLimits("x".repeat(256 * 1024 + 1))).status).toBe(413);
     expect(await storedLimits()).toEqual([]);
+  });
+
+  it("refuses a limit reading from the future, so a fast clock can't hold back the real ones", async () => {
+    expect((await pushLimits({ vega: { five_hour: win(0.9, -86_400_000) } })).status).toBe(400); // observed a day from now
+    expect(await storedLimits()).toEqual([]);
+    await pushLimits({ vega: { five_hour: win(0.2, 60_000) } });
+    expect((await read(thisMonth())).json.limits.vega.five_hour).toEqual(win(0.2, 60_000));
   });
 
   it("answers /ingest/limits 403 for no token, a forged one or another app's, 405 for anything but POST, 503 while INGEST_AUD is empty", async () => {
