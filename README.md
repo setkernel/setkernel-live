@@ -235,7 +235,9 @@ Hours older than 400 days are deleted on each push.
   "seat": "vega", "model": "claude-opus-5-5", "surface": "vm", "input": 0, "output": 0,
   "cache_read": 0, "cache_write": 0, "usd_micros": 0, "requests": 0 }] }`. `hour` is a UTC hour;
   seat is an employee in `src/hq-registry.json` (below), polaris, codex or other; surface one of vm, desktop, cli,
-  cloud, codex; the counts are whole numbers from 0. One bad bucket makes the whole push 400.
+  cloud, codex; the counts are whole numbers from 0. An hour that starts more than 10 minutes after the
+  Worker's clock is bad too: it would show on the page as the newest hour stored and hide a stale feed.
+  One bad bucket makes the whole push 400.
   A bucket pushed again replaces the stored one, so a pusher can resend an hour's running totals.
   The answer is `{ stored, days }`: what is now stored for the hours pushed, per Halifax day and seat.
 - `POST /ingest/limits` (setkernel-live#88) takes each seat's newest 5-hour and weekly limit readings,
@@ -243,7 +245,8 @@ Hours older than 400 days are deleted on each push.
   "resets_at": "…", "observed_at": "…" }, "seven_day": { … }, "event": { "status": "rejected",
   "rate_limit_type": "five_hour", "resets_at": "…", "received_at": "…" } } }`. The seats are the
   registry copy's employees and polaris (Codex has no Claude limits); `utilization` is a fraction from 0; times are
-  ISO 8601 with a zone (`resets_at` may be null: unknown); `status` is allowed, allowed_warning or
+  ISO 8601 with a zone (`resets_at` may be null: unknown), and `observed_at` and `received_at` no more than
+  10 minutes after the Worker's clock (a later one would hold back every real reading until then); `status` is allowed, allowed_warning or
   rejected; any part may be null or left out, and changes nothing then. Other fields are dropped; a bad
   seat, value or time makes the whole push 400. The store (`seat_limits`, one row per seat and part)
   keeps a part only if it is as new as or newer than the one it has, and answers `{ limits }`: every
