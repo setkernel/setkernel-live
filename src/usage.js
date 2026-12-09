@@ -17,6 +17,11 @@ export const KEEP_DAYS = 400;
 const HOUR = /^\d{4}-\d{2}-\d{2}T\d{2}$/;
 const MODEL = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,99}$/;
 const DAY_MS = 86_400_000;
+// How far ahead of the Worker's clock a pushed time may be: a pusher's clock running a little fast.
+// Anything later is refused. A usage hour that starts later would read as the newest hour stored and
+// hide a stale page (public/usage/page.js); a limit reading observed later would hold back every real
+// one until then (Usage.pushLimits keeps a reading only if it is as new as the stored one or newer).
+export const MAX_AHEAD_MS = 10 * 60_000;
 
 // "2026-10-14T03" -> its start in ms, or NaN unless it is a real UTC hour.
 export function hourMs(hour) {
@@ -27,13 +32,15 @@ export function hourMs(hour) {
 export const hourOf = (ms) => new Date(ms).toISOString().slice(0, 13);
 
 // { buckets: [{ hour, seat, model, surface, input, output, cache_read, cache_write, usd_micros,
-// requests }] } -> the buckets with only those fields, or null if any of them is not allowed.
-export function cleanUsage(body, seats = SEATS) {
+// requests }] } -> the buckets with only those fields, or null if any of them is not allowed, an hour
+// that starts more than MAX_AHEAD_MS after `now` included.
+export function cleanUsage(body, seats = SEATS, now = Date.now()) {
   if (!body || typeof body !== "object" || !Array.isArray(body.buckets)) return null;
   const out = [];
   for (const b of body.buckets) {
     if (!b || typeof b !== "object") return null;
-    if (Number.isNaN(hourMs(b.hour)) || !seats.includes(b.seat) || !SURFACES.includes(b.surface)) return null;
+    const start = hourMs(b.hour);
+    if (Number.isNaN(start) || start > now + MAX_AHEAD_MS || !seats.includes(b.seat) || !SURFACES.includes(b.surface)) return null;
     if (typeof b.model !== "string" || !MODEL.test(b.model)) return null;
     if (!COUNTS.every((k) => Number.isSafeInteger(b[k]) && b[k] >= 0)) return null;
     out.push({ hour: b.hour, seat: b.seat, model: b.model, surface: b.surface, ...Object.fromEntries(COUNTS.map((k) => [k, b[k]])) });
@@ -64,30 +71,36 @@ export function isoTime(t) {
 const plain = (o) => !!o && typeof o === "object" && !Array.isArray(o);
 // A reset time may be unknown: null or absent is null, a bad one is undefined.
 const resetsAt = (t) => (t == null ? null : (isoTime(t) ?? undefined));
+// When a reading was taken: a real time no more than MAX_AHEAD_MS after `now`, or null.
+function takenAt(t, now) {
+  const iso = isoTime(t);
+  return iso && Date.parse(iso) <= now + MAX_AHEAD_MS ? iso : null;
+}
 // A window or an event with only the fields the page reads; null if null or absent; undefined if bad.
-function cleanWindow(w) {
+function cleanWindow(w, now) {
   if (w == null) return null;
   if (!plain(w) || typeof w.utilization !== "number" || !Number.isFinite(w.utilization) || w.utilization < 0) return undefined;
-  const resets_at = resetsAt(w.resets_at), observed_at = isoTime(w.observed_at);
+  const resets_at = resetsAt(w.resets_at), observed_at = takenAt(w.observed_at, now);
   return resets_at === undefined || !observed_at ? undefined : { utilization: w.utilization, resets_at, observed_at };
 }
-function cleanEvent(e) {
+function cleanEvent(e, now) {
   if (e == null) return null;
   if (!plain(e) || !STATUSES.includes(e.status) || !WINDOWS.includes(e.rate_limit_type)) return undefined;
-  const resets_at = resetsAt(e.resets_at), received_at = isoTime(e.received_at);
+  const resets_at = resetsAt(e.resets_at), received_at = takenAt(e.received_at, now);
   return resets_at === undefined || !received_at ? undefined : { status: e.status, rate_limit_type: e.rate_limit_type, resets_at, received_at };
 }
 
 // { <seat>: { five_hour, seven_day, event } } -> the same with only the seats given (LIMIT_SEATS), each window's
 // utilization (a fraction, 0.84), resets_at and observed_at, and the event's status, rate_limit_type,
 // resets_at and received_at, times as toISOString() gives them and a missing part null; or null if any
-// seat, window or event is not allowed. Fields it doesn't name are dropped.
-export function cleanLimits(body, seats = LIMIT_SEATS) {
+// seat, window or event is not allowed, an observed_at or received_at more than MAX_AHEAD_MS after `now`
+// included (resets_at is ahead by nature). Fields it doesn't name are dropped.
+export function cleanLimits(body, seats = LIMIT_SEATS, now = Date.now()) {
   if (!plain(body)) return null;
   const out = {};
   for (const [seat, s] of Object.entries(body)) {
     if (!seats.includes(seat) || !plain(s)) return null;
-    const five_hour = cleanWindow(s.five_hour), seven_day = cleanWindow(s.seven_day), event = cleanEvent(s.event);
+    const five_hour = cleanWindow(s.five_hour, now), seven_day = cleanWindow(s.seven_day, now), event = cleanEvent(s.event, now);
     if (five_hour === undefined || seven_day === undefined || event === undefined) return null;
     out[seat] = { five_hour, seven_day, event };
   }
