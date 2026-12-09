@@ -97,6 +97,23 @@ test("cleanLimits refuses the whole push for any bad seat, window or event", () 
   for (const body of [null, [], "x", 5, [seat()]]) assert.equal(cleanLimits(body), null, JSON.stringify(body));
 });
 
+test("a usage hour or a limit reading from the future is refused: it would hide a stale page or pin an old reading", () => {
+  const now = Date.parse("2026-11-04T15:30:00Z");
+  // the current hour is fine, and so is the next one from a pusher whose clock runs a few minutes fast
+  assert.ok(cleanUsage({ buckets: [bucket({ hour: "2026-11-04T15" })] }, SEATS, now));
+  assert.ok(cleanUsage({ buckets: [bucket({ hour: "2026-11-04T16" })] }, SEATS, Date.parse("2026-11-04T15:55:00Z")));
+  for (const hour of ["2026-11-04T16", "2026-11-05T15", "2099-01-01T00"]) {
+    assert.equal(cleanUsage({ buckets: [bucket(), bucket({ hour })] }, SEATS, now), null, hour);
+  }
+  // when a reading was observed or received can't be ahead either; when it resets is ahead by nature
+  assert.ok(cleanLimits({ vega: seat({ five_hour: win({ observed_at: "2026-11-04T15:35:00Z", resets_at: "2026-11-04T19:00:00Z" }) }) }, LIMIT_SEATS, now));
+  const ahead = [
+    { five_hour: win({ observed_at: "2026-11-04T16:00:00Z" }) }, { seven_day: win({ observed_at: "2027-11-04T15:00:00Z" }) },
+    { event: ev({ received_at: "2026-11-05T15:00:00Z" }) },
+  ];
+  for (const part of ahead) assert.equal(cleanLimits({ rigel: seat(), vega: seat(part) }, LIMIT_SEATS, now), null, JSON.stringify(part));
+});
+
 test("isoTime reads only real times with a zone", () => {
   assert.equal(isoTime("2026-11-04T12:00Z"), "2026-11-04T12:00:00.000Z");
   assert.equal(isoTime("2026-11-01T01:30:00-03:00"), "2026-11-01T04:30:00.000Z");
