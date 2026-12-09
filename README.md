@@ -246,7 +246,8 @@ Hours older than 400 days are deleted on each push.
   "rate_limit_type": "five_hour", "resets_at": "…", "received_at": "…" } } }`. The seats are the
   registry copy's employees and polaris (Codex has no Claude limits); `utilization` is a fraction from 0; times are
   ISO 8601 with a zone (`resets_at` may be null: unknown), and `observed_at` and `received_at` no more than
-  10 minutes after the Worker's clock (a later one would hold back every real reading until then); `status` is allowed, allowed_warning or
+  10 minutes after the Worker's clock (a later one would hold back every real reading until then, so one
+  within the 10 minutes can still hold them back that long); `status` is allowed, allowed_warning or
   rejected; any part may be null or left out, and changes nothing then. Other fields are dropped; a bad
   seat, value or time makes the whole push 400. The store (`seat_limits`, one row per seat and part)
   keeps a part only if it is as new as or newer than the one it has, and answers `{ limits }`: every
