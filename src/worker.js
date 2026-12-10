@@ -16,16 +16,58 @@
 // A second, private Durable Object ("usage") holds the usage and the limits, in SQLite; the Hub never sees them.
 import { DurableObject } from "cloudflare:workers";
 import { applyBatch, cleanBatch, emptyReplay, emptyState, homeDay, recordReplay, replaySince, view } from "./logic.js";
-import { jwksFetcher, verifyAccessJwt } from "./access.js";
+import { KeysUnavailable, jwksFetcher, verifyAccessJwt } from "./access.js";
 import { EVENTS, cleanDelivery, cleanWebhook, emptyQueue, fetchHub, parseCursor, pushEvent, readCapped, readQueue, verifySignature } from "./github.js";
 import { delivered, emptyWatch, tick } from "./watch.js";
 import { postMessage } from "./buzz.js";
-import { COUNTS, cleanLimits, cleanUsage, keepFrom, monthRange, sumByDay } from "./usage.js";
+import { COUNTS, LIMIT_SEATS, cleanLimits, cleanUsage, keepFrom, monthRange, sumByDay, unknownSeats } from "./usage.js";
 
 const getKeys = jwksFetcher();
-const MAX_BODY = 256 * 1024;
+const MAX_BODY = 256 * 1024; // bytes, read with readCapped
 // Today's counts are the Halifax day's (hq#177): they reset at midnight in Halifax, not UTC.
 const today = () => homeDay(Date.now());
+// Open sockets the Hub keeps at once; past it, a new viewer gets 503 and the page retries (setkernel-live#116).
+const MAX_SOCKETS = 2000;
+// How long this location's cache serves /api/state and /api/replay before asking the Hub again
+// (setkernel-live#116). The ingest drops this location's copies, so the batch that changed them shows at once.
+const STATE_CACHE_S = 5;
+const REPLAY_CACHE_S = 30;
+
+// The Access check on a private route: null for a good token, otherwise the answer to give. With no
+// keys to check against (Access's certs unreachable and none cached) it is 503, so a pusher retries and
+// a person can tell it isn't their login (setkernel-live#113).
+async function denied(request, aud) {
+  try {
+    return (await verifyAccessJwt(request.headers.get("Cf-Access-Jwt-Assertion"), { aud, getKeys })) ? null : new Response("Forbidden", { status: 403 });
+  } catch (e) {
+    if (!(e instanceof KeysUnavailable)) throw e;
+    return new Response("Access keys unavailable, try again", { status: 503, headers: { "Retry-After": "60" } });
+  }
+}
+
+// The cache keys of what the Hub serves to anyone, per host: the state and the replay's two lengths.
+const stateKey = (url) => new Request(new URL("/api/state", url));
+const replayKey = (url, h) => new Request(new URL(`/api/replay?h=${h}`, url));
+
+// Answers from this location's cache (the Cache API) when it holds `key`, otherwise from load(), kept
+// for `seconds`, so a burst of requests reaches the Hub at most once per period per location. The
+// visitor's Cache-Control is `cacheControl`, whatever the cached copy carries.
+async function cached(key, seconds, cacheControl, load) {
+  const cache = caches.default;
+  let res = await cache.match(key);
+  if (!res) {
+    const fresh = await load();
+    if (!fresh.ok) return fresh;
+    const body = await fresh.arrayBuffer();
+    const keep = new Response(body, fresh);
+    keep.headers.set("Cache-Control", `public, max-age=${seconds}`);
+    await cache.put(key, keep);
+    res = new Response(body, fresh);
+  }
+  const out = new Response(res.body, res);
+  out.headers.set("Cache-Control", cacheControl);
+  return out;
+}
 
 export default {
   async fetch(request, env) {
@@ -35,57 +77,66 @@ export default {
       if (request.headers.get("Upgrade") !== "websocket") return new Response("Expected a WebSocket", { status: 426 });
       return hub().fetch(request); // the upgrade request itself, so the object can answer 101
     }
-    if (pathname === "/api/state") return hub().fetch("https://hub/state");
+    if (pathname === "/api/state") return cached(stateKey(request.url), STATE_CACHE_S, "no-store", () => hub().fetch("https://hub/state"));
     if (pathname === "/api/replay") {
       const h = new URL(request.url).searchParams.get("h") === "24" ? 24 : 1;
-      return hub().fetch(`https://hub/replay?h=${h}`);
+      return cached(replayKey(request.url, h), REPLAY_CACHE_S, "public, max-age=30", () => hub().fetch(`https://hub/replay?h=${h}`));
     }
     if (pathname === "/ingest") {
       if (request.method !== "POST") return new Response("Method not allowed", { status: 405 });
       if (!env.INGEST_AUD) return new Response("Ingest is not configured", { status: 503 });
-      const ok = await verifyAccessJwt(request.headers.get("Cf-Access-Jwt-Assertion"), { aud: env.INGEST_AUD, getKeys });
-      if (!ok) return new Response("Forbidden", { status: 403 });
-      const body = await request.text();
-      if (body.length > MAX_BODY) return new Response("Too large", { status: 413 });
-      return hub().fetch("https://hub/ingest", { method: "POST", body });
+      const no = await denied(request, env.INGEST_AUD);
+      if (no) return no;
+      const body = await readCapped(request, MAX_BODY);
+      if (!body) return new Response("Too large", { status: 413 });
+      const res = await hub().fetch("https://hub/ingest", { method: "POST", body });
+      if (res.ok) await Promise.all([stateKey(request.url), replayKey(request.url, 1), replayKey(request.url, 24)].map((k) => caches.default.delete(k)));
+      return res;
     }
     if (pathname === "/ingest/usage") {
       if (request.method !== "POST") return new Response("Method not allowed", { status: 405 });
       if (!env.INGEST_AUD) return new Response("Ingest is not configured", { status: 503 });
-      const ok = await verifyAccessJwt(request.headers.get("Cf-Access-Jwt-Assertion"), { aud: env.INGEST_AUD, getKeys });
-      if (!ok) return new Response("Forbidden", { status: 403 });
-      const body = await request.text();
-      if (body.length > MAX_BODY) return new Response("Too large", { status: 413 });
-      let buckets;
+      const no = await denied(request, env.INGEST_AUD);
+      if (no) return no;
+      const body = await readCapped(request, MAX_BODY);
+      if (!body) return new Response("Too large", { status: 413 });
+      let parsed, buckets;
       try {
-        buckets = cleanUsage(JSON.parse(body));
+        parsed = JSON.parse(new TextDecoder().decode(body));
+        buckets = cleanUsage(parsed);
       } catch {
         return new Response("Bad JSON", { status: 400 });
       }
       if (!buckets) return new Response("Not usage", { status: 400 });
-      return Response.json(await usage(env).push(buckets, Date.now()), { headers: { "Cache-Control": "no-store" } });
+      // a seat the registry copy doesn't hold yet is left out, and named (setkernel-live#115)
+      const skipped = unknownSeats(parsed.buckets.map((b) => b.seat));
+      const answer = await usage(env).push(buckets, Date.now());
+      return Response.json({ ...answer, ...(skipped.length && { skipped }) }, { headers: { "Cache-Control": "no-store" } });
     }
     if (pathname === "/ingest/limits") {
       if (request.method !== "POST") return new Response("Method not allowed", { status: 405 });
       if (!env.INGEST_AUD) return new Response("Ingest is not configured", { status: 503 });
-      const ok = await verifyAccessJwt(request.headers.get("Cf-Access-Jwt-Assertion"), { aud: env.INGEST_AUD, getKeys });
-      if (!ok) return new Response("Forbidden", { status: 403 });
-      const body = await request.text();
-      if (body.length > MAX_BODY) return new Response("Too large", { status: 413 });
-      let limits;
+      const no = await denied(request, env.INGEST_AUD);
+      if (no) return no;
+      const body = await readCapped(request, MAX_BODY);
+      if (!body) return new Response("Too large", { status: 413 });
+      let parsed, limits;
       try {
-        limits = cleanLimits(JSON.parse(body));
+        parsed = JSON.parse(new TextDecoder().decode(body));
+        limits = cleanLimits(parsed);
       } catch {
         return new Response("Bad JSON", { status: 400 });
       }
       if (!limits) return new Response("Not limits", { status: 400 });
-      return Response.json(await usage(env).pushLimits(limits), { headers: { "Cache-Control": "no-store" } });
+      const skipped = unknownSeats(Object.keys(parsed), LIMIT_SEATS);
+      const answer = await usage(env).pushLimits(limits);
+      return Response.json({ ...answer, ...(skipped.length && { skipped }) }, { headers: { "Cache-Control": "no-store" } });
     }
     if (pathname === "/usage/data") {
       if (request.method !== "GET") return new Response("Method not allowed", { status: 405 });
       if (!env.USAGE_AUD) return new Response("Usage is not configured", { status: 503 });
-      const ok = await verifyAccessJwt(request.headers.get("Cf-Access-Jwt-Assertion"), { aud: env.USAGE_AUD, getKeys });
-      if (!ok) return new Response("Forbidden", { status: 403 });
+      const no = await denied(request, env.USAGE_AUD);
+      if (no) return no;
       const month = new URL(request.url).searchParams.get("month");
       if (!monthRange(month)) return new Response("Bad month, want YYYY-MM", { status: 400 });
       // the newest hour stored goes in a header, so the body keeps the shape #69 shipped
@@ -94,16 +145,16 @@ export default {
     }
     if (pathname === "/usage" || pathname.startsWith("/usage/")) {
       if (!env.USAGE_AUD) return new Response("Usage is not configured", { status: 503 });
-      const ok = await verifyAccessJwt(request.headers.get("Cf-Access-Jwt-Assertion"), { aud: env.USAGE_AUD, getKeys });
-      if (!ok) return new Response("Forbidden", { status: 403 });
+      const no = await denied(request, env.USAGE_AUD);
+      if (no) return no;
       return env.ASSETS.fetch(request);
     }
     if (pathname === "/github/webhook") return githubWebhook(request, env, hub);
     if (pathname === "/github/queue") {
       if (request.method !== "GET") return new Response("Method not allowed", { status: 405 });
       if (!env.QUEUE_AUD) return new Response("Queue is not configured", { status: 503 });
-      const ok = await verifyAccessJwt(request.headers.get("Cf-Access-Jwt-Assertion"), { aud: env.QUEUE_AUD, getKeys });
-      if (!ok) return new Response("Forbidden", { status: 403 });
+      const no = await denied(request, env.QUEUE_AUD);
+      if (no) return no;
       const since = parseCursor(new URL(request.url).searchParams.get("since"));
       if (since === null) return new Response("Bad cursor", { status: 400 });
       return fetchHub(() => hub().fetch(`https://hub/github/queue?since=${since}`));
@@ -231,6 +282,7 @@ export class Hub extends DurableObject {
     this.queue = emptyQueue();
     this.watchState = emptyWatch();
     this.watching = false;
+    this.maxSockets = MAX_SOCKETS;
     ctx.blockConcurrencyWhile(async () => {
       const saved = await ctx.storage.get(["state", "replay", "github-queue", "watch"]);
       this.state = saved.get("state") ?? this.state;
@@ -281,6 +333,7 @@ export class Hub extends DurableObject {
   async fetch(request) {
     const { pathname } = new URL(request.url);
     if (pathname === "/ws") {
+      if (this.ctx.getWebSockets().length >= this.maxSockets) return new Response("Too many viewers, try again", { status: 503, headers: { "Retry-After": "30" } });
       const [client, server] = Object.values(new WebSocketPair());
       this.ctx.acceptWebSocket(server); // hibernatable: the object can sleep between batches
       server.send(JSON.stringify({ t: "hello", ...this.view() }));
@@ -334,11 +387,10 @@ export class Hub extends DurableObject {
       }
       return new Response("ok");
     }
-    if ((pathname === "/github/push-all" || pathname === "/github/push") && request.method === "POST") {
-      // only the Worker calls this, with events it has already verified and cleaned: a list on
-      // push-all, or one on push (from a Worker still on older code, for a few minutes after a deploy)
-      const { delivery, events, cleaned } = await request.json();
-      const { queue, added } = pushEvent(this.queue, delivery, pathname === "/github/push-all" ? events : [cleaned]);
+    if (pathname === "/github/push-all" && request.method === "POST") {
+      // only the Worker calls this, with a list of events it has already verified and cleaned
+      const { delivery, events } = await request.json();
+      const { queue, added } = pushEvent(this.queue, delivery, events);
       if (!added) return new Response("Duplicate");
       this.queue = queue;
       await this.ctx.storage.put("github-queue", queue); // every time, so dedupe survives a restart
@@ -351,7 +403,15 @@ export class Hub extends DurableObject {
     return new Response("Not found", { status: 404 });
   }
 
-  webSocketMessage() {} // viewers never send anything that matters
+  // The page never sends anything, so a socket that does is not the page; each message would wake the
+  // Hub and be billed, so it is closed (1008, policy violation) (setkernel-live#116).
+  webSocketMessage(ws) {
+    try {
+      ws.close(1008, "viewers send nothing");
+    } catch {
+      // already closed
+    }
+  }
 
   webSocketClose(ws, code) {
     try {

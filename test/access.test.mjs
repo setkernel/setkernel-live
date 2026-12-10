@@ -36,9 +36,11 @@ test("wrong audience, issuer, expiry, algorithm, key or signature fail", async (
 test("keys are cached and refetched for an unknown kid", async () => {
   let calls = 0;
   const fetchFn = async () => { calls++; return { ok: true, json: async () => ({ keys: [jwk] }) }; };
-  const keys = jwksFetcher("https://example.test/certs", 3600_000, fetchFn);
+  let t = 0;
+  const keys = jwksFetcher("https://example.test/certs", 3600_000, fetchFn, { now: () => t });
   await keys("k1"); await keys("k1");
   assert.equal(calls, 1);
+  t += 60_000; // an unknown kid refetches, at most once a minute (setkernel-live#113)
   await keys("rotated");
   assert.equal(calls, 2);
 });

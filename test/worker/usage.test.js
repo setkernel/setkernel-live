@@ -133,7 +133,7 @@ describe("usage", () => {
 
   it("refuses a bad push with 400 and stores none of it", async () => {
     const good = bucket("2026-10-14T15", "vega", 1);
-    for (const body of ["{", { buckets: [good, { ...good, seat: "raghav" }] }, { buckets: [{ ...good, surface: "phone" }] }, { buckets: [{ ...good, input: -1 }] }, { buckets: [{ ...good, hour: "2026-10-14 15" }] }, { rows: [good] }]) {
+    for (const body of ["{", { buckets: [good, { ...good, seat: "Raghav" }] }, { buckets: [{ ...good, surface: "phone" }] }, { buckets: [{ ...good, input: -1 }] }, { buckets: [{ ...good, hour: "2026-10-14 15" }] }, { rows: [good] }]) {
       expect((await push(body)).status, JSON.stringify(body)).toBe(400);
     }
     expect((await push("x".repeat(256 * 1024 + 1))).status).toBe(413);
@@ -222,7 +222,7 @@ describe("usage", () => {
 
   it("refuses a bad limits push with 400 and stores none of it", async () => {
     const good = { five_hour: win(0.5, 60_000) };
-    for (const body of ["{", "[]", "null", { codex: good }, { vega: good, raghav: good }, { vega: { five_hour: win(-1, 60_000) } }, { vega: { five_hour: win(0.5, 60_000, { observed_at: "yesterday" }) } }, { vega: { event: { ...rejected(1000), rate_limit_type: "overage" } } }]) {
+    for (const body of ["{", "[]", "null", { codex: good }, { vega: good, Raghav: good }, { vega: { five_hour: win(-1, 60_000) } }, { vega: { five_hour: win(0.5, 60_000, { observed_at: "yesterday" }) } }, { vega: { event: { ...rejected(1000), rate_limit_type: "overage" } } }]) {
       expect((await pushLimits(body)).status, JSON.stringify(body)).toBe(400);
     }
     expect((await pushLimits("x".repeat(256 * 1024 + 1))).status).toBe(413);
