@@ -10,6 +10,7 @@
 //   POST /ingest/limits   each seat's newest 5-hour and weekly limit readings (the same token as /ingest/usage; setkernel-live#88)
 //   GET  /usage/data      that usage summed per Halifax day for ?month=YYYY-MM, and on the current month the limits (its own Access app)
 //   GET  /usage/          the page that reads it (public/usage/), behind the same Access app and token check
+//   GET  any other path with no file: public/404.html, with status 404 (notFound)
 // One Durable Object ("live") holds the picture, a capped 24-hour replay buffer and the GitHub queue,
 // and fans batches out to every open WebSocket.
 // A Cron Trigger asks it every 5 minutes whether updates have stopped, and it tells Buzz #infra.
@@ -108,7 +109,7 @@ export default {
       if (since === null) return new Response("Bad cursor", { status: 400 });
       return fetchHub(() => hub().fetch(`https://hub/github/queue?since=${since}`));
     }
-    return env.ASSETS.fetch(request);
+    return notFound(request, await env.ASSETS.fetch(request), env);
   },
 
   async scheduled(controller, env, ctx) {
@@ -144,6 +145,26 @@ async function githubWebhook(request, env, hub) {
   // 404 there, so fetchHub waits for the new one rather than the old one queueing an empty item
   const push = JSON.stringify({ delivery, events: cleaned });
   return fetchHub(() => hub().fetch("https://hub/github/push-all", { method: "POST", body: push }));
+}
+
+// A GET or HEAD for a path with no file (setkernel-live#102) gets public/404.html with status 404,
+// in place of the platform's empty one. The page is asked for as /404, because the assets redirect
+// /404.html there, and without the visitor's conditional headers, so it never comes back as a 304.
+// Its headers are the assets' own (the CSP from public/_headers among them), less its ETag, which
+// belongs to /404, not to this path. Any other answer, or any other method, passes through.
+// Not assets.not_found_handling: that answers before the Worker runs, so /api/state, /ws and the
+// other routes above would 404 too.
+async function notFound(request, res, env) {
+  if (res.status !== 404 || !["GET", "HEAD"].includes(request.method)) return res;
+  const page = await env.ASSETS.fetch(new Request(new URL("/404", request.url), { method: request.method }));
+  if (!page.ok) {
+    await page.body?.cancel();
+    return res;
+  }
+  await res.body?.cancel();
+  const headers = new Headers(page.headers);
+  headers.delete("ETag");
+  return new Response(page.body, { status: 404, headers });
 }
 
 const usage = (env) => env.USAGE.get(env.USAGE.idFromName("usage"));

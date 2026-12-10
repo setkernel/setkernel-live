@@ -47,6 +47,7 @@ a:focus-visible, summary:focus-visible { outline: 2px solid var(--focus); outlin
 .brand a { text-decoration: none; }
 .brand a:hover { text-decoration: underline; }
 .brand span { font-weight: 400; color: var(--ink-2); }
+.brand .mark { vertical-align: top; margin-right: var(--s2); } /* the favicon beside the name, on 404.html */
 .fresh { margin: 0; font-size: var(--f2); line-height: var(--l2); color: var(--ink-2); text-align: right; }
 .lead { padding: var(--s4) 0; max-width: 1080px; }
 .lead h1 { margin: 0; font-size: var(--f6); line-height: var(--l6); font-weight: 400; letter-spacing: -0.01em; }

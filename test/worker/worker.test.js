@@ -335,6 +335,70 @@ describe("version", () => {
   });
 });
 
+describe("static files and the 404 page (setkernel-live#101, #102)", () => {
+  // every body is read (see ingest)
+  const get = async (path, init) => {
+    const res = await exports.default.fetch(`${BASE}${path}`, init);
+    return { status: res.status, headers: res.headers, text: new TextDecoder().decode(await res.arrayBuffer()) };
+  };
+
+  it("answers a path with no file with 404.html and status 404, under the page's CSP", async () => {
+    for (const path of ["/no-such-page", "/usag", "/api/nothing", "/fonts/none.woff2", "/a/b/c.html"]) {
+      const res = await get(path);
+      expect(res.status, path).toBe(404);
+      expect(res.headers.get("Content-Type"), path).toMatch(/^text\/html/);
+      expect(res.text, path).toContain("There is no page at this address.");
+      expect(res.text, path).toContain('<a href="/">Go to the live page</a>');
+      expect(res.headers.get("Content-Security-Policy"), path).toContain("default-src 'none'");
+      expect(res.headers.get("ETag"), path).toBeNull();
+    }
+    const head = await get("/no-such-page", { method: "HEAD" });
+    expect(head.status).toBe(404);
+    expect(head.text).toBe("");
+  });
+
+  it("answers a visitor's If-None-Match with the 404 page, never a 304", async () => {
+    const page = await exports.default.fetch(`${BASE}/404`);
+    const etag = page.headers.get("ETag");
+    await page.text();
+    const res = await get("/no-such-page", { headers: { "If-None-Match": etag ?? '"x"' } });
+    expect(res.status).toBe(404);
+    expect(res.text).toContain("There is no page at this address.");
+  });
+
+  it("leaves other methods on a path with no file as the assets answer them, without the page", async () => {
+    const res = await get("/no-such-page", { method: "POST", body: "x" });
+    expect(res.status).toBe(404);
+    expect(res.text).not.toContain("There is no page at this address.");
+  });
+
+  it("still serves the page, its files and the Worker's routes", async () => {
+    const page = await get("/");
+    expect(page.status).toBe(200);
+    expect(page.text).toContain('<link rel="apple-touch-icon" href="/apple-touch-icon.png">');
+    for (const path of ["/style.css", "/app.js", "/favicon.svg", "/og.png", "/apple-touch-icon.png", "/robots.txt"]) expect((await get(path)).status, path).toBe(200);
+    expect((await get("/api/state")).status).toBe(200);
+    expect((await get("/ws")).status).toBe(426);
+    expect((await get("/github/webhook")).status).toBe(405);
+    expect((await get("/usage/")).status).toBe(403);
+  });
+
+  it("caches the fonts for a year, and nothing else", async () => {
+    for (const font of ["manrope-latin-400-normal.woff2", "manrope-latin-600-normal.woff2", "ibm-plex-mono-latin-400-normal.woff2"]) {
+      const res = await get(`/fonts/${font}`);
+      expect(res.status, font).toBe(200);
+      expect(res.headers.get("Cache-Control"), font).toBe("public, max-age=31536000, immutable");
+      expect(res.headers.get("Content-Security-Policy"), font).toContain("default-src 'none'");
+      expect(res.headers.get("Strict-Transport-Security"), font).toBe("max-age=31536000; includeSubDomains");
+    }
+    for (const path of ["/", "/style.css", "/no-such-page"]) {
+      const res = await get(path);
+      expect(res.headers.get("Cache-Control") ?? "", path).not.toContain("immutable");
+      expect(res.headers.get("Content-Security-Policy"), path).toContain("default-src 'none'");
+    }
+  });
+});
+
 describe("replay", () => {
   const replay = async (query = "") => {
     const res = await exports.default.fetch(`${BASE}/api/replay${query}`);
