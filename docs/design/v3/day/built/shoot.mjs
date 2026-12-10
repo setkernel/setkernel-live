@@ -1,25 +1,31 @@
 // Takes the built page's screenshots on ?demo, beside the prototype's in docs/design/v3/day, with
 // Playwright's chromium in Halifax time at the prototype's clock (Wednesday 14 October 2026,
 // 16:40 ADT). It serves public/ itself, with the headers from public/_headers, so a CSP violation
-// fails the run. Playwright isn't a dependency of this repo: install it anywhere outside it.
+// fails the run, and answers a path with no file with public/404.html, as the Worker does.
+// Chromium finds fonts only through docs/design/fonts/fonts.conf (FONTCONFIG_FILE): the page's own
+// faces as TTFs, so a character the page's woff2 subsets lack is drawn the same on every machine.
+// macOS's Chromium doesn't read fontconfig, so public/og.png is taken on Linux only.
+// Playwright isn't a dependency of this repo: install it anywhere outside it.
 //   npm i --prefix "$TMPDIR/pw" playwright && npx --prefix "$TMPDIR/pw" playwright install chromium
 //   PLAYWRIGHT_DIR="$TMPDIR/pw" node docs/design/v3/day/built/shoot.mjs [name filter]
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { rootHeaders } from "../../../../../scripts/visual-diff.mjs";
 import { view } from "../../../../../public/lib/state.js";
 import { busyDay, runDay } from "../../../../../public/lib/demo.js";
 
 const dir = process.env.PLAYWRIGHT_DIR;
 if (!dir) throw new Error("set PLAYWRIGHT_DIR to a folder with playwright installed");
 const { chromium } = createRequire(`${dir}/`)("playwright");
+// set before the browser starts, which inherits it; whatever the host had is replaced
+process.env.FONTCONFIG_FILE = fileURLToPath(new URL("../../../fonts/fonts.conf", import.meta.url));
 const pub = new URL("../../../../../public/", import.meta.url);
 const out = (name) => fileURLToPath(new URL(name, import.meta.url));
 
 // public/_headers' rules for /*, as the Worker's assets serve them
-const headers = Object.fromEntries((await readFile(new URL("_headers", pub), "utf8")).split("\n")
-  .filter((l) => /^\s+\S+:/.test(l)).map((l) => [l.trim().slice(0, l.trim().indexOf(":")), l.slice(l.indexOf(":") + 1).trim()]));
+const headers = rootHeaders(await readFile(new URL("_headers", pub), "utf8"));
 const TYPES = { html: "text/html", js: "text/javascript", css: "text/css", svg: "image/svg+xml", woff2: "font/woff2", png: "image/png" };
 const server = createServer(async (req, res) => {
   const path = new URL(req.url, "http://x").pathname.replace(/^\/$/, "/index.html");
@@ -28,7 +34,8 @@ const server = createServer(async (req, res) => {
     res.writeHead(200, { ...headers, "Content-Type": TYPES[path.split(".").pop()] ?? "application/octet-stream" });
     res.end(body);
   } catch {
-    res.writeHead(404).end();
+    // the Worker's notFound: 404.html with status 404
+    res.writeHead(404, { ...headers, "Content-Type": "text/html" }).end(await readFile(new URL("404.html", pub)));
   }
 }).listen(0);
 const origin = `http://localhost:${server.address().port}`;
@@ -68,21 +75,32 @@ export const SHOTS = [
   ["day-wall-down-1920x1080.png", 1920, 1080, "?demo=down&wall"],
   // the share preview (public/og.png): the wide page at 1440 x 756, scaled to 1200 x 630
   ["og.png", 1440, 756, "?demo", "og"],
+  // a path with no file (setkernel-live#102)
+  ["404-1440x900.png", 1440, 900, "no-such-page", "404"],
+  ["404-375x812.png", 375, 812, "no-such-page", "404"],
 ];
 const only = process.argv.slice(2);
+const wanted = (name) => !only.length || only.some((o) => name.includes(o));
+if (wanted("og.png") && process.platform !== "linux") throw new Error("take og.png on Linux, where Chromium reads FONTCONFIG_FILE (or pass a name filter)");
 const browser = await chromium.launch();
 for (const [name, width, height, query, extra] of SHOTS) {
-  if (only.length && !only.some((o) => name.includes(o))) continue;
+  if (!wanted(name)) continue;
   const ctx = await browser.newContext({ viewport: { width, height }, timezoneId: "America/Halifax", locale: "en-CA", deviceScaleFactor: extra === "og" ? 1200 / 1440 : 1 });
   const p = await ctx.newPage();
   await p.clock.setFixedTime(NOW);
   const errors = [];
   p.on("pageerror", (e) => errors.push(e.message));
-  p.on("console", (m) => { if (m.type() === "error" || /Content Security Policy/.test(m.text())) errors.push(m.text()); });
+  p.on("console", (m) => {
+    // the 404 shots' own page answers 404 on purpose; a file it loads must not
+    if (extra === "404" && m.location().url === `${origin}/${query}` && /status of 404/.test(m.text())) return;
+    if (m.type() === "error" || /Content Security Policy/.test(m.text())) errors.push(`${m.text()} ${m.location().url}`);
+  });
   p.on("request", (r) => { if (!r.url().startsWith(origin)) errors.push(`network: ${r.url()}`); });
   if (extra === "api") await mockLive(p);
-  await p.goto(`${origin}/${query}`);
-  await p.waitForFunction(() => document.querySelector("#plot svg") && document.fonts.status === "loaded");
+  const res = await p.goto(`${origin}/${query}`);
+  if (res.status() !== (extra === "404" ? 404 : 200)) errors.push(`status ${res.status()}`);
+  if (extra === "404") await p.evaluate(() => document.fonts.ready);
+  else await p.waitForFunction(() => document.querySelector("#plot svg") && document.fonts.status === "loaded");
   await p.waitForTimeout(300);
   if (extra?.startsWith("scrub")) {
     // keyboard: focus the chart, back from the 16:30 column in steps of ten minutes: 37 to 10:20,
@@ -103,6 +121,17 @@ for (const [name, width, height, query, extra] of SHOTS) {
   await p.screenshot({ path: extra === "og" ? fileURLToPath(new URL("og.png", pub)) : out(name), fullPage: extra === "full" });
   if (errors.length) { console.error(name, errors); process.exitCode = 1; }
   console.log(name);
+  await ctx.close();
+}
+// the home-screen icon (public/apple-touch-icon.png, setkernel-live#100): favicon.svg's mark at
+// 180 x 180 on a full-bleed square, without its rounded corners, since iOS rounds them itself
+if (wanted("apple-touch-icon.png")) {
+  const svg = (await readFile(new URL("favicon.svg", pub), "utf8")).replace(/ rx="[^"]*"/, "");
+  const ctx = await browser.newContext({ viewport: { width: 180, height: 180 } });
+  const p = await ctx.newPage();
+  await p.setContent(`<style>html, body { margin: 0; } svg { display: block; width: 180px; height: 180px; }</style>${svg}`);
+  await p.screenshot({ path: fileURLToPath(new URL("apple-touch-icon.png", pub)) });
+  console.log("apple-touch-icon.png");
   await ctx.close();
 }
 await browser.close();

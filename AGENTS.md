@@ -71,7 +71,8 @@ or nothing live to roll back to, gives the issue `owner` too.
   Raghav picked option C; `public/` builds it (`SILENT`, `?demo=down`), and the prototype stays as it was.
 - `public/`: the page, v3 "Day" (`index.html`, `app.js`, `style.css`, `early.js` for `?wall`
   before the first paint), its security headers (`_headers`), `favicon.svg`, `og.png` (the share
-  preview, taken by `docs/design/v3/day/built/shoot.mjs`) and `fonts/`. The design is
+  preview) and `apple-touch-icon.png` (both taken by `docs/design/v3/day/built/shoot.mjs`),
+  `404.html` (the page for a path with no file) and `fonts/`. The design is
   `docs/design/v3/day/` (the prototype and its README); `built/` holds the built page's shots.
 - `public/usage/`: the private usage page's files (setkernel-live#71), served by the Worker only with
   a `USAGE_AUD` token (`run_worker_first` in `wrangler.jsonc`, pinned by `test/usage-page.test.mjs`).
@@ -150,10 +151,19 @@ or nothing live to roll back to, gives the issue `owner` too.
   then one generic family (`"Manrope", sans-serif`, `"IBM Plex Mono", monospace`), never a named
   system font. The design mockups embed the files from `public/fonts/` (`docs/design/v2/fonts.mjs`,
   `docs/design/v3/day/build.mjs`); `test/page.test.mjs` checks all of it.
-- `public/og.png` (the share preview) is taken by `docs/design/v3/day/built/shoot.mjs` (the `?demo`
-  page at 1440x756, scaled to 1200x630; last regenerated in #49). That script renders through the
-  host's system fonts, with no TTF files and no pinned `FONTCONFIG_FILE`, so glyphs outside the
-  Latin subset (`●`, `○`, `→`) depend on the machine. Pin both when `og.png` is next regenerated.
+- `public/og.png` (the share preview) and `public/apple-touch-icon.png` (`favicon.svg` at 180x180,
+  square corners) are taken by `docs/design/v3/day/built/shoot.mjs` (og: the `?demo` page at
+  1440x756, scaled to 1200x630; last regenerated in #122). That script sets `FONTCONFIG_FILE` to
+  `docs/design/fonts/fonts.conf`, which offers Chromium only the TTFs beside it (Manrope 400 and 600,
+  IBM Plex Mono 400, with their OFL licences), never a system font. They have `→` but not `●` or `○`,
+  so the page must keep drawing those as SVG (`test/glyphs.test.mjs`). macOS's Chromium ignores
+  fontconfig, so the script refuses to take `og.png` anywhere but Linux.
+- `public/_headers`: the `/*` rule (CSP and the rest) applies to every response; `/fonts/*` adds a
+  year-long `immutable` cache, so a changed font needs a new file name. The screenshot servers
+  (`scripts/visual-diff.mjs` `rootHeaders`, both `shoot.mjs`) send only the `/*` rule.
+- A GET or HEAD for a path with no file gets `public/404.html` with status 404 from the Worker's last
+  fallback (`notFound` in `src/worker.js`). Never use `assets.not_found_handling` for it: that answers
+  before the Worker, so `/api/state`, `/ws` and the other Worker routes would 404.
 - `BUZZ_PRIVATE_KEY` is a Worker secret from Infisical (README, "When updates stop"); never put it
   in `wrangler.jsonc`, a log line or an error message.
 - The Durable Object migration tag `v1` creates `Hub`; never edit an applied migration, add a new tag.
