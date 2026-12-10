@@ -8,7 +8,7 @@ import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import worker from "../../src/worker.js";
 import { CERTS, ISSUER } from "../../src/access.js";
-import { COUNTS, hourOf as hour } from "../../src/usage.js";
+import { COUNTS, SEATS, hourOf as hour } from "../../src/usage.js";
 import { homeDay } from "../../public/lib/state.js";
 
 const BASE = "https://live.setkernel.com";
@@ -260,5 +260,26 @@ describe("usage", () => {
       for (const n of Object.values(counts(7_654_321))) expect(text).not.toContain(String(n));
       for (const word of words) expect(text).not.toContain(word);
     }
+  });
+  it("keeps the other seats' hours and readings when a push names a seat the registry copy doesn't have yet, and names it (setkernel-live#115)", async () => {
+    const newcomer = `new-${SEATS.join("").slice(0, 20)}`;
+    const H = "2026-10-14T15";
+    const pushed = await push({ buckets: [bucket(H, "vega", 1), bucket(H, newcomer, 2), bucket("2026-10-14T16", newcomer, 3)] });
+    expect(pushed.status).toBe(200);
+    expect(pushed.json).toEqual({ stored: 1, days: { "2026-10-14": { vega: counts(1) } }, skipped: [newcomer] });
+    expect(await stored()).toEqual([{ hour: H, seat: "vega", model: "claude-opus-5-5", input: 1, requests: 6 }]);
+    const limits = await pushLimits({ vega: { five_hour: win(0.5, 60_000) }, [newcomer]: { five_hour: win(0.9, 60_000) } });
+    expect(limits.status).toBe(200);
+    expect(limits.json).toEqual({ limits: { vega: { five_hour: win(0.5, 60_000), seven_day: null, event: null } }, skipped: [newcomer] });
+    expect((await storedLimits()).map((r) => r.seat)).toEqual(["vega"]);
+    // a push with nothing unknown keeps the answer it had
+    expect(Object.keys((await push({ buckets: [bucket(H, "vega", 1)] })).json)).toEqual(["stored", "days"]);
+  });
+
+  it("measures the 256 KiB cap in bytes on /ingest/usage and /ingest/limits (setkernel-live#116)", async () => {
+    const over = "\u00e9".repeat(128 * 1024) + "x"; // 256 KiB + 1 byte, in about half as many characters
+    expect(new TextEncoder().encode(over).byteLength).toBe(256 * 1024 + 1);
+    expect((await push(over)).status).toBe(413);
+    expect((await pushLimits(over)).status).toBe(413);
   });
 });
