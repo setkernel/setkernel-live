@@ -169,6 +169,105 @@ describe("size cap", () => {
   });
 });
 
+describe("size cap in bytes (setkernel-live#116)", () => {
+  // A valid batch padded to exactly `bytes` bytes of UTF-8, mostly two-byte characters.
+  const paddedBytes = (bytes) => {
+    const body = JSON.stringify(batch([claude()]));
+    const room = bytes - body.length - 9;
+    const out = body.slice(0, -1) + `,"pad":"${"x".repeat(room % 2)}${"\u00e9".repeat(Math.floor(room / 2))}"}`;
+    expect(new TextEncoder().encode(out).byteLength).toBe(bytes);
+    expect(out.length).toBeLessThan(bytes * 0.6);
+    return out;
+  };
+
+  it("answers 413 one byte over 256 KiB written in multi-byte characters, and leaves the state alone", async () => {
+    expect(await ingest(paddedBytes(256 * 1024 + 1))).toBe(413);
+    expect((await state()).counts.claude).toBe(0);
+  });
+
+  it("accepts 256 KiB of multi-byte characters", async () => {
+    expect(await ingest(paddedBytes(256 * 1024))).toBe(200);
+  });
+});
+
+describe("what anonymous visitors can make the Hub do (setkernel-live#116)", () => {
+  // A stand-in Hub that counts its requests, on a host of its own so its answers stay out of the
+  // other tests' cache entries.
+  const ORIGIN = "https://cache-test.setkernel.test";
+  const counting = () => {
+    const seen = [];
+    const HUB = { idFromName: () => "id", get: () => ({ fetch: async (url) => {
+      seen.push(new URL(url).pathname + new URL(url).search);
+      return Response.json({ n: seen.length }, { headers: { "Cache-Control": "no-store" } });
+    } }) };
+    return { seen, env: { ...env, HUB } };
+  };
+  const get = async (path, e) => {
+    const res = await worker.fetch(new Request(`${ORIGIN}${path}`), e);
+    return { status: res.status, cache: res.headers.get("Cache-Control"), json: await res.json() };
+  };
+
+  it("serves /api/state from the cache, so a second request within the period doesn't reach the Hub", async () => {
+    const hubbed = counting();
+    const first = await get("/api/state", hubbed.env);
+    const second = await get("/api/state", hubbed.env);
+    expect(hubbed.seen).toEqual(["/state"]);
+    expect(second).toEqual(first);
+    expect(second.cache).toBe("no-store"); // browsers still ask each time; the Worker answers from its cache
+  });
+
+  it("serves /api/replay from the cache, keyed on h", async () => {
+    const hubbed = counting();
+    for (const q of ["?h=24", "?h=24", "", "?h=1", "?h=7"]) {
+      const r = await get(`/api/replay${q}`, hubbed.env);
+      expect(r.cache).toBe("public, max-age=30");
+    }
+    expect(hubbed.seen).toEqual(["/replay?h=24", "/replay?h=1"]);
+  });
+
+  it("closes a socket that sends anything, with 1008", async () => {
+    const res = await exports.default.fetch(`${BASE}/ws`, { headers: { Upgrade: "websocket" } });
+    expect(res.status).toBe(101);
+    const ws = res.webSocket;
+    sockets.push(ws);
+    const closed = new Promise((resolve) => ws.addEventListener("close", (e) => resolve(e.code)));
+    ws.accept();
+    ws.send("hello");
+    expect(await Promise.race([closed, new Promise((r) => setTimeout(() => r("still open"), 2000))])).toBe(1008);
+  });
+
+  it("refuses a new socket past the cap with 503, and takes one again once a socket closes", async () => {
+    await runInDurableObject(hub(), (instance) => {
+      instance.maxSockets = 1;
+    });
+    const res = await exports.default.fetch(`${BASE}/ws`, { headers: { Upgrade: "websocket" } });
+    expect(res.status).toBe(101);
+    const first = res.webSocket;
+    first.accept();
+    sockets.push(first);
+    const refused = await exports.default.fetch(`${BASE}/ws`, { headers: { Upgrade: "websocket" } });
+    if (refused.webSocket) { // closed after the test, should the cap fail
+      refused.webSocket.accept();
+      sockets.push(refused.webSocket);
+    } else await refused.text();
+    expect(refused.status).toBe(503);
+    expect(refused.webSocket).toBeNull();
+    const closed = new Promise((resolve) => first.addEventListener("close", resolve));
+    first.close(1000, "bye");
+    await closed;
+    let again;
+    for (let i = 0; i < 50; i++) { // the Hub sees the close a moment later
+      again = await exports.default.fetch(`${BASE}/ws`, { headers: { Upgrade: "websocket" } });
+      if (again.status === 101) break;
+      await again.text();
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(again.status).toBe(101);
+    again.webSocket.accept();
+    sockets.push(again.webSocket);
+  });
+});
+
 describe("fan-out", () => {
   it("greets each viewer with the picture, then sends every batch to all of them", async () => {
     await ingest(batch([claude()]));
@@ -507,6 +606,12 @@ describe("GitHub webhook and queue", () => {
     expect([res.status, await res.text()]).toEqual([202, "Queued"]);
     const q = JSON.parse((await pull()).body);
     expect(q.events.map((e) => [e.cursor, e.kind, e.workflow])).toEqual([[1, "run", "CI"]]);
+  });
+
+  it("no longer takes /github/push, kept for a Worker on older code (setkernel-live#116)", async () => {
+    const res = await hub().fetch("https://hub/github/push", { method: "POST", body: JSON.stringify({ delivery: "old-1", cleaned: { key: "run:52", event: { kind: "run", repo: "setkernel-live", private: false, workflow: "CI", conclusion: "success", ts: 1 } } }) });
+    expect([res.status, await res.text()]).toEqual([404, "Not found"]);
+    expect(JSON.parse((await pull()).body).events).toEqual([]);
   });
 
   it("guards the queue: 503 while QUEUE_AUD is empty, 405, 403 and a bad cursor", async () => {

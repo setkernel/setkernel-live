@@ -2,8 +2,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { COUNTS, SEATS, SURFACES, cleanUsage, hourMs, keepFrom, monthRange, sumByDay } from "../src/usage.js";
-import { LIMIT_SEATS, cleanLimits, isoTime, limitSeats, usageSeats } from "../src/usage.js";
-import { render } from "../scripts/copy-hq-registry.mjs";
+import { LIMIT_SEATS, cleanLimits, isoTime, limitSeats, unknownSeats, usageSeats } from "../src/usage.js";
+import { changes, render } from "../scripts/copy-hq-registry.mjs";
 import registry from "../src/hq-registry.json" with { type: "json" };
 
 const bucket = (extra = {}) => ({ hour: "2026-10-14T15", seat: "vega", model: "claude-opus-5-5", surface: "vm", input: 10, output: 20, cache_read: 30, cache_write: 40, usd_micros: 50, requests: 1, ...extra });
@@ -59,6 +59,28 @@ test("a fifth employee row in a scratch registry copy is a seat with no code cha
   for (const bad of ["", 'handle,kind,status\n"vega",employee,active\n', "handle,kind,status\nvega,employee\n", "handle,kind\nvega,employee\n"]) {
     assert.throws(() => render(bad), JSON.stringify(bad));
   }
+});
+
+// setkernel-live#115: a new employee pushes before the registry copy lands. Their buckets and readings are
+// left out and named; every other seat's are kept. Anything that isn't a handle still refuses the push.
+test("a seat the registry copy doesn't have yet is left out and named, and the rest of the push is kept", () => {
+  const newcomer = `new-${registry.employees.join("").slice(0, 20)}`;
+  const buckets = [bucket(), bucket({ seat: newcomer }), bucket({ seat: newcomer, model: "claude-sonnet-5-5" }), bucket({ seat: "polaris" })];
+  assert.deepEqual(cleanUsage({ buckets }), [bucket(), bucket({ seat: "polaris" })]);
+  assert.deepEqual(unknownSeats(buckets.map((b) => b.seat)), [newcomer]);
+  assert.deepEqual(cleanUsage({ buckets: [bucket({ seat: newcomer })] }), []);
+  assert.deepEqual(cleanLimits({ vega: {}, [newcomer]: {} }), { vega: { five_hour: null, seven_day: null, event: null } });
+  assert.deepEqual(unknownSeats(["vega", newcomer], LIMIT_SEATS), [newcomer]);
+  assert.deepEqual(unknownSeats(["vega", "polaris", "other"]), []);
+  for (const seat of ["Vega", "vela!", "", "x".repeat(40), 5, null]) assert.equal(cleanUsage({ buckets: [bucket(), bucket({ seat })] }), null, String(seat));
+  for (const seat of ["Vega", "vela!", "codex", "other"]) assert.equal(cleanLimits({ vega: {}, [seat]: {} }), null, seat);
+});
+
+test("--check names the handles a fresh copy would add and remove", () => {
+  const want = render(people(employee("vega"), employee("vela"), employee("orion")));
+  assert.equal(changes(JSON.stringify({ employees: ["vega", "nova", "orion"] }), want), "adds vela; removes nova");
+  assert.equal(changes(JSON.stringify({ employees: ["orion", "vega", "vela"] }), want), "the same handles in another order");
+  assert.equal(changes(null, want), "src/hq-registry.json is missing or unreadable");
 });
 
 const win = (extra = {}) => ({ utilization: 0.84, resets_at: "2026-11-04T16:10:00.000Z", observed_at: "2026-11-04T14:55:00.000Z", ...extra });
