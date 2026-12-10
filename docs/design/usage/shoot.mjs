@@ -12,6 +12,7 @@ import { createServer } from "node:http";
 import { mkdir, readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { rootHeaders } from "../../../scripts/visual-diff.mjs";
 
 const dir = process.env.PLAYWRIGHT_DIR;
 if (!dir) throw new Error("set PLAYWRIGHT_DIR to a folder with playwright installed");
@@ -21,8 +22,7 @@ const before = process.argv[2] === "before";
 const out = (name) => fileURLToPath(new URL(before ? `before/${name}` : name, import.meta.url));
 
 // public/_headers' rules for /*, as the Worker's assets serve them
-const headers = Object.fromEntries((await readFile(new URL("_headers", pub), "utf8")).split("\n")
-  .filter((l) => /^\s+\S+:/.test(l)).map((l) => [l.trim().slice(0, l.trim().indexOf(":")), l.slice(l.indexOf(":") + 1).trim()]));
+const headers = rootHeaders(await readFile(new URL("_headers", pub), "utf8"));
 const TYPES = { html: "text/html", js: "text/javascript", css: "text/css", svg: "image/svg+xml", woff2: "font/woff2", png: "image/png" };
 const server = createServer(async (req, res) => {
   const path = new URL(req.url, "http://x").pathname.replace(/^\/usage\/?$/, "/usage/index.html");
