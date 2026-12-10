@@ -37,6 +37,24 @@ export function render(peopleCsv) {
   return JSON.stringify({ employees }, null, 2) + "\n";
 }
 
+// The committed copy's text (null if missing) and a fresh one's -> what differs, in handles, for --check's
+// message (handles are public: the copy holds nothing else).
+export function changes(haveText, wantText) {
+  let have;
+  try {
+    have = JSON.parse(haveText).employees;
+    if (!Array.isArray(have)) throw new Error("no employees");
+  } catch {
+    return "src/hq-registry.json is missing or unreadable";
+  }
+  const want = JSON.parse(wantText).employees;
+  const adds = want.filter((h) => !have.includes(h));
+  const removes = have.filter((h) => !want.includes(h));
+  const parts = [adds.length && `adds ${adds.join(", ")}`, removes.length && `removes ${removes.join(", ")}`].filter(Boolean);
+  if (parts.length) return parts.join("; ");
+  return have.join() === want.join() ? "the same handles, written differently" : "the same handles in another order";
+}
+
 function main(argv) {
   const i = argv.indexOf("--hq");
   const hq = i >= 0 ? argv[i + 1] : undefined;
@@ -55,7 +73,7 @@ function main(argv) {
     let have = null;
     try { have = readFileSync(OUT, "utf8"); } catch { /* missing counts as differing */ }
     if (have === text) return 0;
-    console.error("copy-hq-registry: src/hq-registry.json differs from the hq registry");
+    console.error(`copy-hq-registry: src/hq-registry.json differs from the hq registry (a fresh copy ${changes(have, text)}); run it without --check and commit the file`);
     return 1;
   }
   writeFileSync(OUT, text);

@@ -1,35 +1,19 @@
 // Who may read /status. Access admits only its policy's people and service tokens at the edge
 // (setkernel-cloudflare, access stack); index.js checks the token again with verifyAccessJwt
 // below, so a mistake in the Access config still can't open the page. This file verifies the
-// token and maps the verified claims to a viewer and a scope. jwksFetcher and verifyAccessJwt
-// began as a copy of the control Worker's access.js (setkernel-live's before it); status keeps its own.
+// token and maps the verified claims to a viewer and a scope. verifyAccessJwt began as a copy of
+// the control Worker's access.js (setkernel-live's before it); jwksFetcher is setkernel-live's own
+// (src/access.js), shared so the two can't drift (setkernel-live#113). With no keys to be had it
+// throws, which verifyAccessJwt below turns into null: a 401 here.
+import { CERTS, ISSUER, jwksFetcher } from "../../../src/access.js";
 
-export const ISSUER = "https://setkernel.cloudflareaccess.com";
-export const CERTS = `${ISSUER}/cdn-cgi/access/certs`;
+export { CERTS, ISSUER, jwksFetcher };
 
 function b64urlBytes(s) {
   const b64 = s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4);
   return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
 }
 const b64urlJson = (s) => JSON.parse(new TextDecoder().decode(b64urlBytes(s)));
-
-// Access's signing keys, cached for an hour (they rotate rarely). An unknown kid refetches, but
-// not more than once every minRefetchMs, so junk tokens can't turn every request into a fetch.
-export function jwksFetcher(url = CERTS, ttlMs = 3600_000, fetchFn = (u) => fetch(u), minRefetchMs = 60_000) {
-  let keys = null;
-  let at = 0;
-  return async (kid) => {
-    const age = Date.now() - at;
-    const unknown = kid && keys && !keys.some((k) => k.kid === kid);
-    if (!keys || age >= ttlMs || (unknown && age >= minRefetchMs)) {
-      const r = await fetchFn(url);
-      if (!r.ok) throw new Error(`certs: HTTP ${r.status}`);
-      keys = (await r.json()).keys ?? [];
-      at = Date.now();
-    }
-    return keys;
-  };
-}
 
 // The claims of an unexpired RS256 token from setkernel's Access, for this app (aud), signed by
 // one of Access's current keys; null for anything else.

@@ -26,16 +26,28 @@ export function hourMs(hour) {
 }
 export const hourOf = (ms) => new Date(ms).toISOString().slice(0, 13);
 
+// hq registry/naming.md's handle, as scripts/copy-hq-registry.mjs copies them.
+export const HANDLE = /^[a-z][a-z0-9-]{0,31}$/;
+// A seat named in a push that is shaped like a handle but is neither one of `seats` nor a seat that is
+// no one (polaris, codex, other): most likely an employee added to the hq registry before its copy here
+// lands (setkernel-live#115). Their buckets and readings are left out, and the answer names them, so
+// one newcomer can't stop every other seat's hours.
+const newcomer = (seat, seats) => typeof seat === "string" && HANDLE.test(seat) && !seats.includes(seat) && !usageSeats([]).includes(seat);
+// The seats a push names that are left out, once each, in order.
+export const unknownSeats = (names, seats = SEATS) => [...new Set(names.filter((s) => newcomer(s, seats)))];
+
 // { buckets: [{ hour, seat, model, surface, input, output, cache_read, cache_write, usd_micros,
-// requests }] } -> the buckets with only those fields, or null if any of them is not allowed.
+// requests }] } -> the buckets with only those fields, or null if any of them is not allowed. A
+// bucket of a seat unknownSeats names is checked like the rest, then left out.
 export function cleanUsage(body, seats = SEATS) {
   if (!body || typeof body !== "object" || !Array.isArray(body.buckets)) return null;
   const out = [];
   for (const b of body.buckets) {
     if (!b || typeof b !== "object") return null;
-    if (Number.isNaN(hourMs(b.hour)) || !seats.includes(b.seat) || !SURFACES.includes(b.surface)) return null;
+    if (Number.isNaN(hourMs(b.hour)) || !(seats.includes(b.seat) || newcomer(b.seat, seats)) || !SURFACES.includes(b.surface)) return null;
     if (typeof b.model !== "string" || !MODEL.test(b.model)) return null;
     if (!COUNTS.every((k) => Number.isSafeInteger(b[k]) && b[k] >= 0)) return null;
+    if (!seats.includes(b.seat)) continue;
     out.push({ hour: b.hour, seat: b.seat, model: b.model, surface: b.surface, ...Object.fromEntries(COUNTS.map((k) => [k, b[k]])) });
   }
   return out;
@@ -81,15 +93,16 @@ function cleanEvent(e) {
 // { <seat>: { five_hour, seven_day, event } } -> the same with only the seats given (LIMIT_SEATS), each window's
 // utilization (a fraction, 0.84), resets_at and observed_at, and the event's status, rate_limit_type,
 // resets_at and received_at, times as toISOString() gives them and a missing part null; or null if any
-// seat, window or event is not allowed. Fields it doesn't name are dropped.
+// seat, window or event is not allowed. Fields it doesn't name are dropped. A seat unknownSeats names
+// is checked like the rest, then left out; codex and other have no limits, so they refuse the push.
 export function cleanLimits(body, seats = LIMIT_SEATS) {
   if (!plain(body)) return null;
   const out = {};
   for (const [seat, s] of Object.entries(body)) {
-    if (!seats.includes(seat) || !plain(s)) return null;
+    if (!(seats.includes(seat) || newcomer(seat, seats)) || !plain(s)) return null;
     const five_hour = cleanWindow(s.five_hour), seven_day = cleanWindow(s.seven_day), event = cleanEvent(s.event);
     if (five_hour === undefined || seven_day === undefined || event === undefined) return null;
-    out[seat] = { five_hour, seven_day, event };
+    if (seats.includes(seat)) out[seat] = { five_hour, seven_day, event };
   }
   return out;
 }
