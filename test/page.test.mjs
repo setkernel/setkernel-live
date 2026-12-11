@@ -205,6 +205,21 @@ test("share preview tags point at a 1200x630 PNG on this origin", () => {
   assert.ok(png.length < 300_000, "small enough for every card scraper");
   assert.match(html, /<link rel="icon" href="\/favicon\.svg" type="image\/svg\+xml">/);
   assert.match(read("favicon.svg"), /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
+  // iOS and chat apps skip an SVG icon (setkernel-live#100): a 180 x 180 PNG, from shoot.mjs
+  assert.match(html, /<link rel="apple-touch-icon" href="\/apple-touch-icon\.png">/);
+  const icon = readFileSync(new URL("apple-touch-icon.png", pub));
+  assert.equal(icon.subarray(1, 4).toString(), "PNG");
+  assert.deepEqual([icon.readUInt32BE(16), icon.readUInt32BE(20)], [180, 180]);
+});
+
+test("the 404 page (setkernel-live#102): the mark, one sentence, a link home, the page's own styles and nothing else", () => {
+  const html = read("404.html");
+  assert.match(html, /<img class="mark" src="\/favicon\.svg"/);
+  assert.match(html, /<p>There is no page at this address\. <a href="\/">Go to the live page<\/a>\.<\/p>/);
+  assert.match(html, /<meta name="robots" content="noindex">/);
+  const fetched = [...html.matchAll(/<(?:link|script|img|iframe)\b[^>]*\b(?:src|href)="([^"]+)"/gi)].map((m) => m[1]);
+  assert.deepEqual(fetched, ["/favicon.svg", "/apple-touch-icon.png", "/style.css", "/favicon.svg"], "only this origin's files");
+  assert.doesNotMatch(html, /<script|style=|<style/i, "no script, and no inline style for the CSP to block");
 });
 
 test("share preview words describe Day, with star names only and no sky", () => {

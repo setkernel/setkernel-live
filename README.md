@@ -58,7 +58,16 @@ wall service ── filtered events ──▶  /ingest (Access: service token on
   when the repo is public. No code, conversations, titles, numbers, usernames, hostnames, branches,
   commit messages, run links or customer data.
 - `/ingest` sits behind a Cloudflare Access app that admits only the `live-ingest` service token
-  (setkernel/setkernel-cloudflare, access stack). The Worker checks the Access token again.
+  (setkernel/setkernel-cloudflare, access stack). The Worker checks the Access token again, against
+  Access's signing keys (`src/access.js`, cached for an hour). If a refetch of the keys fails, the last
+  good ones keep working for up to a day past their hour and the failure is logged once; a fetch is
+  tried at most once a minute. With no keys at all, every Access-checked route answers 503 with
+  `Retry-After: 60`, not 403 (setkernel-live#113). Each ingest route reads at most 256 KiB, in bytes.
+- What anyone can make the Hub do is bounded (setkernel-live#116). `/api/state` and `/api/replay` are
+  served from Cloudflare's cache at each location, for 5 s and 30 s (the replay per `h`), so a burst of
+  requests reaches the Hub at most once per period; an `/ingest` drops that location's copies. The
+  Hub keeps at most 2,000 open sockets and answers 503 past that (the page retries with backoff), and
+  it closes a socket that sends anything with 1008: the page never sends.
 
 ## Deploy
 
@@ -235,24 +244,34 @@ Hours older than 400 days are deleted on each push.
   "seat": "vega", "model": "claude-opus-5-5", "surface": "vm", "input": 0, "output": 0,
   "cache_read": 0, "cache_write": 0, "usd_micros": 0, "requests": 0 }] }`. `hour` is a UTC hour;
   seat is an employee in `src/hq-registry.json` (below), polaris, codex or other; surface one of vm, desktop, cli,
-  cloud, codex; the counts are whole numbers from 0. One bad bucket makes the whole push 400.
+  cloud, codex; the counts are whole numbers from 0. An hour that starts more than 10 minutes after the
+  Worker's clock is bad too: it would show on the page as the newest hour stored and hide a stale feed.
+  One bad bucket makes the whole push 400.
   A bucket pushed again replaces the stored one, so a pusher can resend an hour's running totals.
   The answer is `{ stored, days }`: what is now stored for the hours pushed, per Halifax day and seat.
+  A seat shaped like a handle that the registry copy doesn't hold yet (a new employee, before the
+  copy below lands) is not a bad bucket (setkernel-live#115): its buckets are checked like the rest,
+  then left out, the other seats' are stored, and the answer adds `skipped: ["<handle>"]`. Its hours
+  are lost until they are pushed again after the copy is deployed.
 - `POST /ingest/limits` (setkernel-live#88) takes each seat's newest 5-hour and weekly limit readings,
   behind the same Access app and `INGEST_AUD` check: `{ "vega": { "five_hour": { "utilization": 0.84,
   "resets_at": "…", "observed_at": "…" }, "seven_day": { … }, "event": { "status": "rejected",
   "rate_limit_type": "five_hour", "resets_at": "…", "received_at": "…" } } }`. The seats are the
   registry copy's employees and polaris (Codex has no Claude limits); `utilization` is a fraction from 0; times are
-  ISO 8601 with a zone (`resets_at` may be null: unknown); `status` is allowed, allowed_warning or
+  ISO 8601 with a zone (`resets_at` may be null: unknown), and `observed_at` and `received_at` no more than
+  10 minutes after the Worker's clock (a later one would hold back every real reading until then, so one
+  within the 10 minutes can still hold them back that long); `status` is allowed, allowed_warning or
   rejected; any part may be null or left out, and changes nothing then. Other fields are dropped; a bad
-  seat, value or time makes the whole push 400. The store (`seat_limits`, one row per seat and part)
+  seat (codex, other, or no handle), value or time makes the whole push 400. A handle the registry copy
+  doesn't hold yet is left out after its readings are checked, as on `/ingest/usage`, and named in
+  `skipped`. The store (`seat_limits`, one row per seat and part)
   keeps a part only if it is as new as or newer than the one it has, and answers `{ limits }`: every
   seat's as now stored.
 - The employees are a copy of setkernel/hq's `registry/people.csv` (setkernel-live#96): each employee
   who isn't removed, as the wall gives them a lane, handles only. A person added or removed there
   needs no code edit here, only a fresh copy: `node scripts/copy-hq-registry.mjs --hq <hq checkout>`,
-  then commit `src/hq-registry.json` (`--check` exits 1 when the committed copy differs). Never edit
-  it by hand.
+  then commit `src/hq-registry.json` (`--check` exits 1 when the committed copy differs, and names the
+  handles a fresh copy would add and remove). Never edit it by hand.
 - `GET /usage/data?month=YYYY-MM` needs a token for its own Access app, checked against
   `USAGE_AUD` (the "live usage" Access app, setkernel-cloudflare#119; its tag is in `wrangler.jsonc`).
   With no login Access answers 302 to its login page; if `USAGE_AUD` were ever empty the Worker would

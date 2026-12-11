@@ -58,6 +58,8 @@ afterEach(async () => {
   // abortAllDurableObjects() do too, but log a stack trace each time).
   await runInDurableObject(hub(), (_, ctx) => ctx.storage.deleteAll());
   await evictDurableObject(hub(), { webSockets: "close" });
+  // and the Worker's cached /api/state and /api/replay (setkernel-live#116), which outlive the object
+  for (const path of ["/api/state", "/api/replay?h=1", "/api/replay?h=24"]) await caches.default.delete(new Request(`${BASE}${path}`));
 });
 
 // POSTs a batch as sk-obs01 would (a valid token unless one is given) and returns the status.
@@ -166,6 +168,105 @@ describe("size cap", () => {
 
   it("accepts a body at the cap", async () => {
     expect(await ingest(padded(256 * 1024))).toBe(200);
+  });
+});
+
+describe("size cap in bytes (setkernel-live#116)", () => {
+  // A valid batch padded to exactly `bytes` bytes of UTF-8, mostly two-byte characters.
+  const paddedBytes = (bytes) => {
+    const body = JSON.stringify(batch([claude()]));
+    const room = bytes - body.length - 9;
+    const out = body.slice(0, -1) + `,"pad":"${"x".repeat(room % 2)}${"\u00e9".repeat(Math.floor(room / 2))}"}`;
+    expect(new TextEncoder().encode(out).byteLength).toBe(bytes);
+    expect(out.length).toBeLessThan(bytes * 0.6);
+    return out;
+  };
+
+  it("answers 413 one byte over 256 KiB written in multi-byte characters, and leaves the state alone", async () => {
+    expect(await ingest(paddedBytes(256 * 1024 + 1))).toBe(413);
+    expect((await state()).counts.claude).toBe(0);
+  });
+
+  it("accepts 256 KiB of multi-byte characters", async () => {
+    expect(await ingest(paddedBytes(256 * 1024))).toBe(200);
+  });
+});
+
+describe("what anonymous visitors can make the Hub do (setkernel-live#116)", () => {
+  // A stand-in Hub that counts its requests, on a host of its own so its answers stay out of the
+  // other tests' cache entries.
+  const ORIGIN = "https://cache-test.setkernel.test";
+  const counting = () => {
+    const seen = [];
+    const HUB = { idFromName: () => "id", get: () => ({ fetch: async (url) => {
+      seen.push(new URL(url).pathname + new URL(url).search);
+      return Response.json({ n: seen.length }, { headers: { "Cache-Control": "no-store" } });
+    } }) };
+    return { seen, env: { ...env, HUB } };
+  };
+  const get = async (path, e) => {
+    const res = await worker.fetch(new Request(`${ORIGIN}${path}`), e);
+    return { status: res.status, cache: res.headers.get("Cache-Control"), json: await res.json() };
+  };
+
+  it("serves /api/state from the cache, so a second request within the period doesn't reach the Hub", async () => {
+    const hubbed = counting();
+    const first = await get("/api/state", hubbed.env);
+    const second = await get("/api/state", hubbed.env);
+    expect(hubbed.seen).toEqual(["/state"]);
+    expect(second).toEqual(first);
+    expect(second.cache).toBe("no-store"); // browsers still ask each time; the Worker answers from its cache
+  });
+
+  it("serves /api/replay from the cache, keyed on h", async () => {
+    const hubbed = counting();
+    for (const q of ["?h=24", "?h=24", "", "?h=1", "?h=7"]) {
+      const r = await get(`/api/replay${q}`, hubbed.env);
+      expect(r.cache).toBe("public, max-age=30");
+    }
+    expect(hubbed.seen).toEqual(["/replay?h=24", "/replay?h=1"]);
+  });
+
+  it("closes a socket that sends anything, with 1008", async () => {
+    const res = await exports.default.fetch(`${BASE}/ws`, { headers: { Upgrade: "websocket" } });
+    expect(res.status).toBe(101);
+    const ws = res.webSocket;
+    sockets.push(ws);
+    const closed = new Promise((resolve) => ws.addEventListener("close", (e) => resolve(e.code)));
+    ws.accept();
+    ws.send("hello");
+    expect(await Promise.race([closed, new Promise((r) => setTimeout(() => r("still open"), 2000))])).toBe(1008);
+  });
+
+  it("refuses a new socket past the cap with 503, and takes one again once a socket closes", async () => {
+    await runInDurableObject(hub(), (instance) => {
+      instance.maxSockets = 1;
+    });
+    const res = await exports.default.fetch(`${BASE}/ws`, { headers: { Upgrade: "websocket" } });
+    expect(res.status).toBe(101);
+    const first = res.webSocket;
+    first.accept();
+    sockets.push(first);
+    const refused = await exports.default.fetch(`${BASE}/ws`, { headers: { Upgrade: "websocket" } });
+    if (refused.webSocket) { // closed after the test, should the cap fail
+      refused.webSocket.accept();
+      sockets.push(refused.webSocket);
+    } else await refused.text();
+    expect(refused.status).toBe(503);
+    expect(refused.webSocket).toBeNull();
+    const closed = new Promise((resolve) => first.addEventListener("close", resolve));
+    first.close(1000, "bye");
+    await closed;
+    let again;
+    for (let i = 0; i < 50; i++) { // the Hub sees the close a moment later
+      again = await exports.default.fetch(`${BASE}/ws`, { headers: { Upgrade: "websocket" } });
+      if (again.status === 101) break;
+      await again.text();
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(again.status).toBe(101);
+    again.webSocket.accept();
+    sockets.push(again.webSocket);
   });
 });
 
@@ -335,6 +436,70 @@ describe("version", () => {
   });
 });
 
+describe("static files and the 404 page (setkernel-live#101, #102)", () => {
+  // every body is read (see ingest)
+  const get = async (path, init) => {
+    const res = await exports.default.fetch(`${BASE}${path}`, init);
+    return { status: res.status, headers: res.headers, text: new TextDecoder().decode(await res.arrayBuffer()) };
+  };
+
+  it("answers a path with no file with 404.html and status 404, under the page's CSP", async () => {
+    for (const path of ["/no-such-page", "/usag", "/api/nothing", "/fonts/none.woff2", "/a/b/c.html"]) {
+      const res = await get(path);
+      expect(res.status, path).toBe(404);
+      expect(res.headers.get("Content-Type"), path).toMatch(/^text\/html/);
+      expect(res.text, path).toContain("There is no page at this address.");
+      expect(res.text, path).toContain('<a href="/">Go to the live page</a>');
+      expect(res.headers.get("Content-Security-Policy"), path).toContain("default-src 'none'");
+      expect(res.headers.get("ETag"), path).toBeNull();
+    }
+    const head = await get("/no-such-page", { method: "HEAD" });
+    expect(head.status).toBe(404);
+    expect(head.text).toBe("");
+  });
+
+  it("answers a visitor's If-None-Match with the 404 page, never a 304", async () => {
+    const page = await exports.default.fetch(`${BASE}/404`);
+    const etag = page.headers.get("ETag");
+    await page.text();
+    const res = await get("/no-such-page", { headers: { "If-None-Match": etag ?? '"x"' } });
+    expect(res.status).toBe(404);
+    expect(res.text).toContain("There is no page at this address.");
+  });
+
+  it("leaves other methods on a path with no file as the assets answer them, without the page", async () => {
+    const res = await get("/no-such-page", { method: "POST", body: "x" });
+    expect(res.status).toBe(404);
+    expect(res.text).not.toContain("There is no page at this address.");
+  });
+
+  it("still serves the page, its files and the Worker's routes", async () => {
+    const page = await get("/");
+    expect(page.status).toBe(200);
+    expect(page.text).toContain('<link rel="apple-touch-icon" href="/apple-touch-icon.png">');
+    for (const path of ["/style.css", "/app.js", "/favicon.svg", "/og.png", "/apple-touch-icon.png", "/robots.txt"]) expect((await get(path)).status, path).toBe(200);
+    expect((await get("/api/state")).status).toBe(200);
+    expect((await get("/ws")).status).toBe(426);
+    expect((await get("/github/webhook")).status).toBe(405);
+    expect((await get("/usage/")).status).toBe(403);
+  });
+
+  it("caches the fonts for a year, and nothing else", async () => {
+    for (const font of ["manrope-latin-400-normal.woff2", "manrope-latin-600-normal.woff2", "ibm-plex-mono-latin-400-normal.woff2"]) {
+      const res = await get(`/fonts/${font}`);
+      expect(res.status, font).toBe(200);
+      expect(res.headers.get("Cache-Control"), font).toBe("public, max-age=31536000, immutable");
+      expect(res.headers.get("Content-Security-Policy"), font).toContain("default-src 'none'");
+      expect(res.headers.get("Strict-Transport-Security"), font).toBe("max-age=31536000; includeSubDomains");
+    }
+    for (const path of ["/", "/style.css", "/no-such-page"]) {
+      const res = await get(path);
+      expect(res.headers.get("Cache-Control") ?? "", path).not.toContain("immutable");
+      expect(res.headers.get("Content-Security-Policy"), path).toContain("default-src 'none'");
+    }
+  });
+});
+
 describe("replay", () => {
   const replay = async (query = "") => {
     const res = await exports.default.fetch(`${BASE}/api/replay${query}`);
@@ -495,18 +660,19 @@ describe("GitHub webhook and queue", () => {
     expect(q.events.flatMap(Object.values).filter((v) => [8801, 9901, 9902, 9002, 4243, 78, "8801", "4243", "78"].includes(v))).toEqual([]);
   });
 
-  it("pushes a delivery's events on a route an older Hub doesn't know, and still takes one from an older Worker", async () => {
+  it("pushes a delivery's events on a route an older Hub doesn't know", async () => {
     // what the Worker sends now: a list, on push-all, which a Hub on older code answers 404 to (so
     // fetchHub waits for the new one) instead of queueing an empty item
     const calls = [];
     const fakeHub = { idFromName: () => "id", get: () => ({ fetch: async (url, init) => { calls.push([new URL(url).pathname, JSON.parse(init.body)]); return new Response("Queued", { status: 202 }); } }) };
     expect(await deliver("workflow_run", run(51), { delivery: "new-1", envOverride: { ...withSecret, HUB: fakeHub } })).toEqual({ status: 202, text: "Queued" });
     expect(calls).toEqual([["/github/push-all", { delivery: "new-1", events: [{ key: "run:51", event: expect.objectContaining({ kind: "run", workflow: "deploy" }) }] }]]);
-    // a Worker still on older code sends one event on push: the new Hub queues it
+  });
+
+  it("no longer takes /github/push, kept for a Worker on older code (setkernel-live#116)", async () => {
     const res = await hub().fetch("https://hub/github/push", { method: "POST", body: JSON.stringify({ delivery: "old-1", cleaned: { key: "run:52", event: { kind: "run", repo: "setkernel-live", private: false, workflow: "CI", conclusion: "success", ts: 1 } } }) });
-    expect([res.status, await res.text()]).toEqual([202, "Queued"]);
-    const q = JSON.parse((await pull()).body);
-    expect(q.events.map((e) => [e.cursor, e.kind, e.workflow])).toEqual([[1, "run", "CI"]]);
+    expect([res.status, await res.text()]).toEqual([404, "Not found"]);
+    expect(JSON.parse((await pull()).body).events).toEqual([]);
   });
 
   it("guards the queue: 503 while QUEUE_AUD is empty, 405, 403 and a bad cursor", async () => {

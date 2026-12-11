@@ -59,11 +59,25 @@ export function summary(shots) {
   ].join("\n");
 }
 
+// The headers public/_headers sets in its /* rule, the ones every response gets. The other rules
+// (/fonts/*'s Cache-Control, setkernel-live#101) are left out, so a local server that sends these on
+// every file sends nothing meant for some paths only. docs/design/**/shoot.mjs read it too.
+export function rootHeaders(text) {
+  const out = {};
+  let root = false;
+  for (const line of text.split("\n")) {
+    const t = line.trim();
+    if (!t || t.startsWith("#")) continue;
+    if (!/^\s/.test(line)) root = t === "/*";
+    else if (root && t.includes(":")) out[t.slice(0, t.indexOf(":")).trim()] = t.slice(t.indexOf(":") + 1).trim();
+  }
+  return out;
+}
+
 // A static server over one checkout's public/, with the headers its public/_headers sets for /*.
 const TYPES = { html: "text/html", js: "text/javascript", css: "text/css", svg: "image/svg+xml", woff2: "font/woff2", png: "image/png" };
 async function serve(pub) {
-  const headers = Object.fromEntries((await readFile(join(pub, "_headers"), "utf8")).split("\n")
-    .filter((l) => /^\s+\S+:/.test(l)).map((l) => [l.trim().slice(0, l.trim().indexOf(":")), l.slice(l.indexOf(":") + 1).trim()]));
+  const headers = rootHeaders(await readFile(join(pub, "_headers"), "utf8"));
   const server = createServer(async (req, res) => {
     const path = new URL(req.url, "http://x").pathname.replace(/^\/$/, "/index.html");
     try {

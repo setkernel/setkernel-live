@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { SHOTS, isUiPath, summary, uiChanged } from "../scripts/visual-diff.mjs";
+import { SHOTS, isUiPath, rootHeaders, summary, uiChanged } from "../scripts/visual-diff.mjs";
 
 const script = fileURLToPath(new URL("../scripts/visual-diff.mjs", import.meta.url));
 const plan = (paths) => spawnSync(process.execPath, [script, "plan"], { input: paths.join("\n"), encoding: "utf8" });
@@ -42,6 +42,14 @@ test("bad usage exits 2", () => {
 test("it draws ?demo at 1440 x 900 and 375 x 812", () => {
   assert.deepEqual(SHOTS.map(([, w, h, q]) => `${w}x${h}${q}`), ["1440x900?demo", "375x812?demo"]);
   assert.equal(new Set(SHOTS.map(([n]) => n)).size, SHOTS.length);
+});
+
+test("the screenshot servers send public/_headers' /* rule on every file, and no other rule's headers", () => {
+  const text = "/*\n  A: 1\n  B: x: y; z\n\n# a comment\n/fonts/*\n  Cache-Control: immutable\n/*\n  C: 3\n";
+  assert.deepEqual(rootHeaders(text), { A: "1", B: "x: y; z", C: "3" });
+  const real = rootHeaders(readFileSync(new URL("../public/_headers", import.meta.url), "utf8"));
+  assert.match(real["Content-Security-Policy"], /^default-src 'none';/);
+  assert.equal(real["Cache-Control"], undefined, "/fonts/*'s cache header stays on the fonts");
 });
 
 test("the summary has a row per shot and says what changed or failed", () => {

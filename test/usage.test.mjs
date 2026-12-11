@@ -2,8 +2,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { COUNTS, SEATS, SURFACES, cleanUsage, hourMs, keepFrom, monthRange, sumByDay } from "../src/usage.js";
-import { LIMIT_SEATS, cleanLimits, isoTime, limitSeats, usageSeats } from "../src/usage.js";
-import { render } from "../scripts/copy-hq-registry.mjs";
+import { LIMIT_SEATS, cleanLimits, isoTime, limitSeats, unknownSeats, usageSeats } from "../src/usage.js";
+import { changes, render } from "../scripts/copy-hq-registry.mjs";
 import registry from "../src/hq-registry.json" with { type: "json" };
 
 const bucket = (extra = {}) => ({ hour: "2026-10-14T15", seat: "vega", model: "claude-opus-5-5", surface: "vm", input: 10, output: 20, cache_read: 30, cache_write: 40, usd_micros: 50, requests: 1, ...extra });
@@ -19,7 +19,7 @@ test("cleanUsage keeps a good push, field for field, and nothing else", () => {
 
 test("cleanUsage refuses the whole push for any bad bucket", () => {
   const bad = [
-    { seat: "Vega" }, { seat: "raghav" }, { seat: undefined }, { surface: "phone" },
+    { seat: "Vega" }, { seat: "a b" }, { seat: undefined }, { surface: "phone" }, // a handle it doesn't know is left out (#115)
     { hour: "2026-10-14" }, { hour: "2026-10-14T24" }, { hour: "2026-02-30T00" }, { hour: "2026-10-14T03:00" }, { hour: 1 },
     { model: "" }, { model: "a b" }, { model: "x".repeat(101) }, { model: 5 },
     { input: -1 }, { output: 1.5 }, { cache_read: "3" }, { cache_write: null }, { usd_micros: 2 ** 53 }, { requests: undefined },
@@ -32,14 +32,14 @@ test("cleanUsage refuses the whole push for any bad bucket", () => {
 const people = (...rows) => ["handle,kind,github_login,github_id,status,persona,lane", "boss,owner,boss-login,1,active,no,", ...rows].join("\n") + "\n";
 const employee = (handle, status = "active", n = 2) => `${handle},employee,${handle}-login,${n},${status},yes,`;
 
-test("the seats are the registry copy's employees, then polaris, codex and other; anyone else is refused", () => {
+test("the seats are the registry copy's employees, then polaris, codex and other; anyone else is left out", () => {
   assert.deepEqual(Object.keys(registry), ["employees"], "handles only: this repo is public");
   assert.ok(registry.employees.length > 0 && registry.employees.every((h) => /^[a-z][a-z0-9-]{0,31}$/.test(h)), JSON.stringify(registry));
   assert.deepEqual(SEATS, [...registry.employees, "polaris", "codex", "other"]);
   assert.deepEqual(LIMIT_SEATS, [...registry.employees, "polaris"]);
   const stranger = registry.employees.join("-").slice(0, 31) + "x"; // a handle the copy doesn't hold, whoever it holds
-  assert.equal(cleanUsage({ buckets: [bucket({ seat: stranger })] }), null, stranger);
-  assert.equal(cleanLimits({ [stranger]: {} }), null, stranger);
+  assert.deepEqual(cleanUsage({ buckets: [bucket({ seat: stranger })] }), [], stranger);
+  assert.deepEqual(cleanLimits({ [stranger]: {} }), {}, stranger);
 });
 
 test("a fifth employee row in a scratch registry copy is a seat with no code change; owner and removed rows are not", () => {
@@ -49,16 +49,40 @@ test("a fifth employee row in a scratch registry copy is a seat with no code cha
   assert.ok(!render(csv).includes("login"), "no logins or ids in the copy");
   assert.deepEqual(cleanUsage({ buckets: [bucket({ seat: "vela" })] }, usageSeats(employees)), [bucket({ seat: "vela" })]);
   assert.deepEqual(cleanLimits({ vela: {} }, limitSeats(employees)), { vela: { five_hour: null, seven_day: null, event: null } });
-  for (const s of ["nova", "boss", "Vela"]) {
-    assert.equal(cleanUsage({ buckets: [bucket({ seat: s })] }, usageSeats(employees)), null, s);
-    assert.equal(cleanLimits({ [s]: {} }, limitSeats(employees)), null, s);
+  for (const s of ["nova", "boss"]) { // handles, so left out (#115)
+    assert.deepEqual(cleanUsage({ buckets: [bucket({ seat: s })] }, usageSeats(employees)), [], s);
+    assert.deepEqual(cleanLimits({ [s]: {} }, limitSeats(employees)), {}, s);
   }
+  assert.equal(cleanUsage({ buckets: [bucket({ seat: "Vela" })] }, usageSeats(employees)), null);
+  assert.equal(cleanLimits({ Vela: {} }, limitSeats(employees)), null);
   assert.equal(cleanLimits({ codex: {} }, limitSeats(employees)), null);
   // A row that isn't a plain handle is left out, and the same handle twice counts once.
   assert.deepEqual(JSON.parse(render(people(employee("vega"), employee("Bad Name"), employee("vega")))).employees, ["vega"]);
   for (const bad of ["", 'handle,kind,status\n"vega",employee,active\n', "handle,kind,status\nvega,employee\n", "handle,kind\nvega,employee\n"]) {
     assert.throws(() => render(bad), JSON.stringify(bad));
   }
+});
+
+// setkernel-live#115: a new employee pushes before the registry copy lands. Their buckets and readings are
+// left out and named; every other seat's are kept. Anything that isn't a handle still refuses the push.
+test("a seat the registry copy doesn't have yet is left out and named, and the rest of the push is kept", () => {
+  const newcomer = `new-${registry.employees.join("").slice(0, 20)}`;
+  const buckets = [bucket(), bucket({ seat: newcomer }), bucket({ seat: newcomer, model: "claude-sonnet-5-5" }), bucket({ seat: "polaris" })];
+  assert.deepEqual(cleanUsage({ buckets }), [bucket(), bucket({ seat: "polaris" })]);
+  assert.deepEqual(unknownSeats(buckets.map((b) => b.seat)), [newcomer]);
+  assert.deepEqual(cleanUsage({ buckets: [bucket({ seat: newcomer })] }), []);
+  assert.deepEqual(cleanLimits({ vega: {}, [newcomer]: {} }), { vega: { five_hour: null, seven_day: null, event: null } });
+  assert.deepEqual(unknownSeats(["vega", newcomer], LIMIT_SEATS), [newcomer]);
+  assert.deepEqual(unknownSeats(["vega", "polaris", "other"]), []);
+  for (const seat of ["Vega", "vela!", "", "x".repeat(40), 5, null]) assert.equal(cleanUsage({ buckets: [bucket(), bucket({ seat })] }), null, String(seat));
+  for (const seat of ["Vega", "vela!", "codex", "other"]) assert.equal(cleanLimits({ vega: {}, [seat]: {} }), null, seat);
+});
+
+test("--check names the handles a fresh copy would add and remove", () => {
+  const want = render(people(employee("vega"), employee("vela"), employee("orion")));
+  assert.equal(changes(JSON.stringify({ employees: ["vega", "nova", "orion"] }), want), "adds vela; removes nova");
+  assert.equal(changes(JSON.stringify({ employees: ["orion", "vega", "vela"] }), want), "the same handles in another order");
+  assert.equal(changes(null, want), "src/hq-registry.json is missing or unreadable");
 });
 
 const win = (extra = {}) => ({ utilization: 0.84, resets_at: "2026-11-04T16:10:00.000Z", observed_at: "2026-11-04T14:55:00.000Z", ...extra });
@@ -83,7 +107,7 @@ test("cleanLimits keeps the seats' windows and event, field for field, and drops
 
 test("cleanLimits refuses the whole push for any bad seat, window or event", () => {
   const bad = [
-    { codex: seat() }, { other: seat() }, { raghav: seat() }, { Vega: seat() }, { vega: null }, { vega: [] }, { vega: "x" },
+    { codex: seat() }, { other: seat() }, { "a b": seat() }, { Vega: seat() }, { vega: null }, { vega: [] }, { vega: "x" },
     { vega: seat({ five_hour: win({ utilization: -0.01 }) }) }, { vega: seat({ five_hour: win({ utilization: "0.5" }) }) },
     { vega: seat({ seven_day: win({ utilization: Infinity }) }) }, { vega: seat({ seven_day: win({ utilization: NaN }) }) },
     { vega: seat({ five_hour: win({ utilization: undefined }) }) }, { vega: seat({ five_hour: [] }) }, { vega: seat({ five_hour: 0.5 }) },
@@ -95,6 +119,23 @@ test("cleanLimits refuses the whole push for any bad seat, window or event", () 
   ];
   for (const body of bad) assert.equal(cleanLimits({ rigel: seat(), ...body }), null, JSON.stringify(body));
   for (const body of [null, [], "x", 5, [seat()]]) assert.equal(cleanLimits(body), null, JSON.stringify(body));
+});
+
+test("a usage hour or a limit reading from the future is refused: it would hide a stale page or pin an old reading", () => {
+  const now = Date.parse("2026-11-04T15:30:00Z");
+  // the current hour is fine, and so is the next one from a pusher whose clock runs a few minutes fast
+  assert.ok(cleanUsage({ buckets: [bucket({ hour: "2026-11-04T15" })] }, SEATS, now));
+  assert.ok(cleanUsage({ buckets: [bucket({ hour: "2026-11-04T16" })] }, SEATS, Date.parse("2026-11-04T15:55:00Z")));
+  for (const hour of ["2026-11-04T16", "2026-11-05T15", "2099-01-01T00"]) {
+    assert.equal(cleanUsage({ buckets: [bucket(), bucket({ hour })] }, SEATS, now), null, hour);
+  }
+  // when a reading was observed or received can't be ahead either; when it resets is ahead by nature
+  assert.ok(cleanLimits({ vega: seat({ five_hour: win({ observed_at: "2026-11-04T15:35:00Z", resets_at: "2026-11-04T19:00:00Z" }) }) }, LIMIT_SEATS, now));
+  const ahead = [
+    { five_hour: win({ observed_at: "2026-11-04T16:00:00Z" }) }, { seven_day: win({ observed_at: "2027-11-04T15:00:00Z" }) },
+    { event: ev({ received_at: "2026-11-05T15:00:00Z" }) },
+  ];
+  for (const part of ahead) assert.equal(cleanLimits({ rigel: seat(), vega: seat(part) }, LIMIT_SEATS, now), null, JSON.stringify(part));
 });
 
 test("isoTime reads only real times with a zone", () => {

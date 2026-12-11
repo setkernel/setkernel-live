@@ -10,9 +10,12 @@ PLAYWRIGHT_DIR="$TMPDIR/pw" node docs/design/v3/day/built/shoot.mjs          # e
 PLAYWRIGHT_DIR="$TMPDIR/pw" node docs/design/v3/day/built/shoot.mjs wall     # only names containing "wall"
 ```
 
-`shoot.mjs` serves `public/` itself with the headers from `public/_headers`, so it fails on a CSP
-violation, a page error, a request to another host, horizontal scroll, or a wall canvas that
-doesn't fit the window.
+`shoot.mjs` serves `public/` itself with the headers from `public/_headers`' `/*` rule, so it fails
+on a CSP violation, a page error, a request to another host, horizontal scroll, or a wall canvas that
+doesn't fit the window. A path with no file gets `public/404.html` with status 404, as from the
+Worker. Chromium sees only the TTFs in [`../../../fonts`](../../../fonts/fonts.conf), through
+`FONTCONFIG_FILE`; `public/og.png` is taken on Linux only, since macOS's Chromium ignores it. It also
+writes `public/apple-touch-icon.png`: `public/favicon.svg` at 180×180 with square corners.
 
 | Shot | Address | What it shows |
 |---|---|---|
@@ -26,6 +29,7 @@ doesn't fit the window.
 | `day-live-1024x768.png` | `?demo` | a width the prototype didn't draw: the Now list above the chart |
 | `day-wall-*.png` | `?demo&wall` | the wall at 2560×1440, 1920×1080, 1440×810, a quiet day, and a 1280×1024 window |
 | `day-down-*.png`, `day-wall-down-1920x1080.png` | `?demo=down` | Orion's VM stopped at 14:05 (setkernel-live#54, option C of [`../../not-reporting`](../../not-reporting/README.md)): the page, scrubbed to 15:20, the phone and the wall |
+| `404-1440x900.png`, `404-375x812.png` | `/no-such-page` | the 404 page (setkernel-live#102) |
 
 ## Where the built page differs from the prototype, on purpose
 - **The masthead on `?demo`** says "Demo: sample data, not the real office · live page" where the
