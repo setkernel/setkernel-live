@@ -2,6 +2,7 @@
   "plan": "Workers Paid, $5 a month; no spend above it (setkernel/hq docs/decisions/0007-model-v4c.html)",
   "checked": "2026-10-15",
   "thresholds": { "alert": 0.5, "degrade": 0.8, "refuse": 0.95 },
+  "unreadAlertHours": 6,
   "metrics": {
     "workers_requests": {
       "label": "Workers requests",

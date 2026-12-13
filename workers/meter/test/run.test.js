@@ -100,8 +100,9 @@ test("KV writes: one report a run, flags only when they change", async () => {
   assert.equal(afterFirst, 3); // report, alert, degrade
   for (let h = 2; h <= 6; h++) await run(env, HOUR(h), { fetchImpl: fakeGraphQL(rowsFor("queues_ops", 850000 + h)) });
   assert.equal(kv.puts - afterFirst, 5); // the report only
-  // first run with no report clears leftover flags; later quiet runs delete nothing
-  assert.equal(kv.deletes, 1); // refuse, which was never set
+  // each run compares the flags with KV, not with the last report (#112): refuse was never set, so
+  // nothing is deleted, on the first run or after
+  assert.equal(kv.deletes, 0);
 });
 
 test("a flag deleted from KV by hand is back after the next run", async () => {

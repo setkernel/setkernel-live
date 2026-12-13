@@ -56,6 +56,8 @@ export function evaluate({ allowances, usage, now, day = 1, prev = null, drill =
     let stale = false;
     const error = usage.errors[id];
     const unknown = usage.unknown?.[id];
+    // Not read this run (an error, a "try again", or no value): since when, across runs and windows.
+    const unreadSince = used == null ? (prev?.metrics?.[id]?.unreadSince ?? now.toISOString()) : null;
     if (used == null) {
       // Unreadable: keep the last value from the same window, so a failing query can never
       // lower a flag. A gauge's window moves every hour, so match on the window kind instead.
@@ -73,6 +75,7 @@ export function evaluate({ allowances, usage, now, day = 1, prev = null, drill =
       windowStart,
       resetsAt: spec.window === "gauge" ? null : w.end.toISOString(),
       ...(stale && { stale }),
+      ...(unreadSince && { unreadSince }),
       ...(error && { error }),
       ...(unknown && { unknown }),
       ...(d?.metric === id && { drill: d.expiresAt }),
@@ -100,12 +103,19 @@ export function evaluate({ allowances, usage, now, day = 1, prev = null, drill =
   const overPace = Object.keys(metrics)
     .filter((id) => metrics[id].projected != null && metrics[id].projected >= metrics[id].allowance)
     .sort();
+  // Unread for unreadAlertHours or more: a lasting outage, alerted even while a last value is held.
+  const limit = unreadLimitMs(allowances);
+  const unread = Object.keys(metrics)
+    .filter((id) => metrics[id].unreadSince && now - Date.parse(metrics[id].unreadSince) >= limit)
+    .sort();
   return {
     at: now.toISOString(),
     metrics,
     flags,
     errors,
     unknown,
+    unread,
+    unreadHours: limit / HOUR,
     overPace,
     drill: d,
     gateways: usage.gateways ?? null,
@@ -113,16 +123,33 @@ export function evaluate({ allowances, usage, now, day = 1, prev = null, drill =
   };
 }
 
+const HOUR = 3600000;
+export const DAY = 24 * HOUR;
+const unreadLimitMs = (allowances) => (Number(allowances.unreadAlertHours) || 6) * HOUR;
+
+// A metric that went on pace again within a day of being named in a delivered alert sends nothing.
+// `paceAlerted` is { metric: ISO time it was last named in a delivered alert }.
+export function newPace(report, paceAlerted, now) {
+  return report.overPace.filter((id) => {
+    const last = Date.parse(paceAlerted?.[id]);
+    return !(now - last < DAY);
+  });
+}
+
 // What the alert is about. A new alert goes out when this changes, and keeps being retried each
-// hour until one is delivered.
+// hour until one is delivered. Not overPace: a projection can cross the allowance and back within
+// a day; newPace sends it at most once a day per metric.
 export function signature(report) {
+  const limit = (report.unreadHours ?? 6) * HOUR;
+  const now = Date.parse(report.at);
   return JSON.stringify({
     flags: FLAGS.filter((f) => report.flags[f]).map((f) => [f, report.flags[f].metrics]),
     errors: report.errors,
     // A blip with a last known value changes nothing and sends nothing; a metric that has never
     // been read is unguarded, so that stays in the alert.
     unknown: (report.unknown ?? []).filter((id) => report.metrics[id].used == null),
-    overPace: report.overPace,
+    // Unread past the limit: changes when it gets there and every day after, so the alert repeats daily.
+    unread: (report.unread ?? []).map((id) => [id, Math.floor((now - Date.parse(report.metrics[id].unreadSince) - limit) / DAY)]),
     drill: report.drill?.metric ?? null,
     workersAi: report.gateways?.workersAi ?? [],
     // Not report.topScripts: the top script moves as usage does, and would re-send the alert.
@@ -151,6 +178,13 @@ export function message(report, { full = false } = {}) {
     alert: "🟡 **sk-meter: 50%** of an allowance is used.",
   }[top] ?? "✅ **sk-meter**: every metric is under 50% of its allowance.";
   const lines = [(report.drill ? "[DRILL] " : "") + head];
+  if (report.gap) {
+    lines.push(`No run for ${report.gap.hours} hours: the last report was at ${when(report.gap.since)}. Usage was not checked in between; check the cron trigger and the last deploy.`);
+  }
+  if (report.unread?.length) {
+    const since = report.unread.map((id) => `${report.metrics[id].label} (since ${when(report.metrics[id].unreadSince)})`);
+    lines.push(`Not read for ${report.unreadHours ?? 6} hours or more: ${since.join(", ")}; flags keep their last known values. Repeats daily while it lasts.`);
+  }
   for (const m of Object.values(report.metrics)) {
     if (m.used != null && (full || m.level !== "ok")) lines.push(line(m));
   }

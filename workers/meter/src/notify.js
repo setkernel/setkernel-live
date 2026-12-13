@@ -15,6 +15,8 @@ export function payload(alert) {
   return { source, text: alert.text, mention: alert.mention, title: `${source}: ${first.trim()}`.slice(0, 200), message: alert.text };
 }
 
+export const NOTIFY_TIMEOUT_MS = 10000;
+
 export async function notify(env, alert, fetchImpl = fetch) {
   const url = env.ALERT_WEBHOOK_URL;
   if (!url) {
@@ -35,6 +37,8 @@ export async function notify(env, alert, fetchImpl = fetch) {
     // Access answers a refused token with a redirect to its login page; following it could end in
     // a 200 and count the alert as delivered. A redirect is a failure, retried next hour.
     redirect: "manual",
+    // A relay that never answers fails the delivery (retried next hour) instead of hanging the run.
+    signal: AbortSignal.timeout(NOTIFY_TIMEOUT_MS),
     body: JSON.stringify(payload(alert)),
   });
   if (!res.ok) throw new Error(`alert webhook answered HTTP ${res.status}`);

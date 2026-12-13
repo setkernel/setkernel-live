@@ -168,6 +168,8 @@ export class TransientError extends Error {}
 
 // Waits after the 1st, 2nd and 3rd failure: up to four requests for one dataset, then it is unknown.
 export const RETRY_DELAYS_MS = [2000, 5000, 10000];
+// Each request's limit; four of them and the waits stay well inside a cron run's 15 minutes.
+export const QUERY_TIMEOUT_MS = 30000;
 const TRY_AGAIN = /try again/i;
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -177,6 +179,8 @@ async function queryOnce(env, source, window, fetchImpl) {
     res = await fetchImpl(ENDPOINT, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${env.CF_ANALYTICS_TOKEN}` },
+      // A query that hangs is a "try again" (retried, then unknown), never a run that never ends.
+      signal: AbortSignal.timeout(QUERY_TIMEOUT_MS),
       body: JSON.stringify({
         query: buildQuery(source),
         variables: { account: env.CF_ACCOUNT_ID, start: window.start.toISOString(), end: window.end.toISOString() },

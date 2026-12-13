@@ -37,14 +37,36 @@ workflows (each read Infisical through an identity bound to a workflow there).
   the last of them resets (`until`; `null` when storage holds it, because only deleting data
   brings that down).
 - A query that fails keeps the metric's last value from the same window, so an outage of the
-  analytics API never lowers a flag; the failure is in the alert.
+  analytics API never lowers a flag. How long it has been unread is tracked (`unreadSince`) and
+  alerted (below).
 - Pro-rated: once 10% of a window has passed, a metric on pace to pass its allowance before the
   reset is named in the alert. Flags act on actual use, not the projection.
+- Every run compares each flag with KV and writes or deletes only what differs, so a flag deleted
+  by hand comes back on the next run (within the hour).
+- A `meter:report` or `meter:drill` that isn't a JSON object is treated as absent and logged
+  (`meter:report is malformed`); a bad report is rewritten by that run, which sends the full
+  baseline as a first run does.
 - A reader that can't reach KV treats it as degrade, not refuse.
 - The Workers and Durable Object queries also group by `scriptName` in the same query, so a
   metric projected to reach 50% names its top script in the alert (`topScripts` in the report).
-- An alert goes out when the flags, errors, on-pace list or Workers AI gateways change, and is
-  retried each hour until delivered.
+
+## What alerts, and when
+Every alert is one POST to `ALERT_WEBHOOK_URL` (`src/notify.js`, 10 s timeout; each GraphQL
+query has a 30 s timeout). One that fails is retried every hour until it is delivered.
+
+| Alert | When |
+|---|---|
+| The baseline, every metric listed | The first run, or a run whose `meter:report` is missing or malformed; resent in full each hour until delivered |
+| A flag on, off, or naming other metrics | On the run that sees the change |
+| A metric can't be read (an error such as a 403 or a rejected field, or no value known at all) | On the run that sees the change |
+| A metric unread for 6 hours or more ("Not read for 6 hours or more", `unreadAlertHours` in `allowances.json`), error or "try again", with or without a last known value | When it reaches 6 hours, then once every 24 hours while it lasts; again once it is read |
+| Runs missed (the dead-man check): the previous report is more than 2 hours old (`GAP_HOURS` in `src/index.js`) | On the first run after the gap ("No run for N hours"), once; retried until delivered |
+| On pace to pass an allowance | When a metric goes on pace, at most once a day per metric: going off pace sends nothing |
+| The drill starts or ends, or AI Gateways that send to Workers AI change | On the run that sees the change |
+
+Nothing is sent for a "try again" blip shorter than 6 hours on a metric with a last known value, or
+for usage moving inside a level. The dead-man check runs only when the cron runs: a trigger that
+never fires again sends nothing from here.
 
 ## What it costs
 Its own use of the plan (https://developers.cloudflare.com/workers/platform/pricing/), a month:
@@ -53,8 +75,8 @@ Its own use of the plan (https://developers.cloudflare.com/workers/platform/pric
 |---|---|---|---|
 | Workers requests (cron runs) | 720 | 10,000,000 | 0.01% |
 | Workers CPU time | estimate: a few ms a run, well under 36,000 ms | 30,000,000 ms | <0.2% |
-| KV reads | 1,440 (report + drill each run) | 10,000,000 | 0.01% |
-| KV writes | 720 (report) + a few on flag changes | 1,000,000 | <0.1% |
+| KV reads | 3,600 (report, drill and the three flags each run) | 10,000,000 | 0.04% |
+| KV writes | 720 (report) + a few when a flag differs from KV | 1,000,000 | <0.1% |
 | GraphQL Analytics subrequests | ~11 a run; up to ~44 when every dataset needs its 3 retries | not billed | |
 
 ## Commands
