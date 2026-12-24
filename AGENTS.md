@@ -175,6 +175,7 @@ or nothing live to roll back to, gives the issue `owner` too.
   copy more than handles into it (no logins, ids, names or emails: this repo is public).
 - vitest stays on 4.1.x for now: with vitest 5.0.4, `@cloudflare/vitest-plugin` 1.4.0 failed every
   suite ("no such file or directory, readAll …/.vitest-cache/…"). Plugin 1.13.2 (with wrangler 4.177.0,
-  setkernel-live#129) accepts vitest `^4.1.0 || ^5.0.0` and passes on 4.1.11; vitest 5 with it is untried.
+  setkernel-live#129) accepts vitest `^4.1.0 || ^5.0.0` and passes on 4.1.12 (setkernel-live#142, which cleared
+  the `@vitest/mocker` advisories in 4.1.11); vitest 5 with it is untried.
 - In worker tests, read every response body. An unread body keeps the request open, and
   `evictDurableObject` then waits for it until the test times out.
