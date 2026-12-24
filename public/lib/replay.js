@@ -1,6 +1,6 @@
 // Turning the replay buffer (/api/replay, or the demo's) into a timed show: an hour in a minute,
 // a day in two. No DOM here.
-import { AGENTS, COLUMNS, PULSE_KINDS, isRequest } from "./state.js";
+import { AGENTS, COLUMNS, PULSE_KINDS, isRequest, recordReplay } from "./state.js";
 
 export const REPLAYS = {
   1: { hours: 1, durationMs: 60_000, maxPulses: 900 },
@@ -60,4 +60,23 @@ export function eventsBefore(data, from) {
     if (w.ts < from && AGENTS.includes(w.agent)) out.push({ t: "msg", kind: isRequest(w) ? "request" : "github", agent: w.agent, action: w.action, ...(w.repo ? { repo: w.repo } : {}), ts: w.ts });
   }
   return out.sort((x, y) => x.ts - y.ts);
+}
+
+// The live batches the page keeps (setkernel-live#138): /api/replay can be up to 30 s old (the
+// Worker caches it per location), so a batch that came over the socket after the Hub made that
+// answer isn't in it. keepLive adds a batch's events with the Hub's `now` (ms) and keeps the last
+// LIVE_KEEP_MS, well past the cache's 30 s.
+export const LIVE_KEEP_MS = 120_000;
+export function keepLive(live, events, now) {
+  return [...(live ?? []).filter((b) => b.now > now - LIVE_KEEP_MS), { now, events: events ?? [] }];
+}
+
+// The page's replay buffer from an /api/replay answer and the live batches: the answer, plus the
+// events of every batch the Hub sent after it made the answer (its `now`), each once. Batches
+// up to that `now` are already in the answer. An answer with no `now` is taken alone, as before.
+export function mergeReplay(answer, live, now) {
+  const base = { pulses: Array.isArray(answer?.pulses) ? answer.pulses : [], work: Array.isArray(answer?.work) ? answer.work : [] };
+  if (typeof answer?.now !== "number") return base;
+  const events = (live ?? []).filter((b) => b.now > answer.now).flatMap((b) => b.events);
+  return events.length ? recordReplay(base, { events }, now) : base;
 }

@@ -11,6 +11,7 @@ import { fitWall, pageMode } from "/lib/layout.js";
 import { drawNowList, drawTall, drawWide, fillLegend, fillTable } from "/lib/chart.js";
 import { busyDay, downDay, quietDay, runDay } from "/lib/demo.js";
 import { nextReconnect } from "/lib/backoff.js";
+import { keepLive, mergeReplay } from "/lib/replay.js";
 
 const $ = (id) => document.getElementById(id);
 const root = document.documentElement;
@@ -23,6 +24,7 @@ let skew = 0; // server clock minus ours
 const serverNow = () => Date.now() + skew;
 let current = { agents: {}, counts: {}, byAgent: {}, seen: {}, line: {}, feed: [], ci: [], lastIngest: 0 };
 let replay = emptyReplay();
+let live = []; // the last live batches, for loadReplay (lib/replay.js keepLive)
 
 // ---- drawing
 let D = null, plot = null, scrub = null, mode = null, drawing = false, tableKey = "";
@@ -157,6 +159,8 @@ function apply(msg) {
   if (msg.t === "batch" && Array.isArray(msg.events)) {
     // the page keeps its own copy of the replay buffer up to date, with the same reducer
     replay = recordReplay(replay, { events: msg.events }, serverNow());
+    // and remembers it with the Hub's clock, so a replay answer made before it can't drop it
+    live = keepLive(live, msg.events, typeof msg.now === "number" ? msg.now : serverNow());
     announcer.add(msg.events);
   }
   render();
@@ -170,7 +174,7 @@ async function getJson(url) {
 async function loadReplay() {
   try {
     const r = await getJson("/api/replay?h=24");
-    replay = { pulses: Array.isArray(r.pulses) ? r.pulses : [], work: Array.isArray(r.work) ? r.work : [] };
+    replay = mergeReplay(r, live, serverNow());
     render();
   } catch (err) {
     console.error(err);

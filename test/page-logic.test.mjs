@@ -7,7 +7,7 @@ import { ENGINEERS } from "../src/logic.js";
 import { STAR_NOTE, age, ciSummary, ciWhere, ciWord, clock, createAnnouncer, deed, doing, fitHeadline, freshness, headline, headlineForms, plain, reviewTarget, sentence, stateWords, summarise, tally, todaySince, whenDay, whereWork, zoneName } from "../public/lib/words.js";
 import { DOWN, busyDay, createDemo, downDay, quietDay, runDay, seeded, slowDemo } from "../public/lib/demo.js";
 import { view } from "../public/lib/state.js";
-import { eventsBefore, plan } from "../public/lib/replay.js";
+import { eventsBefore, keepLive, mergeReplay, plan } from "../public/lib/replay.js";
 
 const T0 = 490_000 * 3600; // seconds; 2025-11-23 16:00 UTC
 
@@ -319,6 +319,31 @@ test("replay: the events before the show, so the line can catch up first", () =>
   const mid = { pulses: [[(T0 + 3600) / 60, 2]], work: [] };
   assert.equal(plan(mid, { from: T0 + 3630, to: T0 + 7200, durationMs: 60_000, maxPulses: 900, rand: () => 0.5 }).length, 2);
   assert.deepEqual(eventsBefore(mid, T0 + 3630), []);
+});
+
+test("replay: an answer older than the live batches keeps them, each once (setkernel-live#138)", () => {
+  const T = (T0 + 3600) * 1000; // the answer's now, in ms (the Hub's clock)
+  const early = { t: "msg", kind: "github", agent: "Vega", action: "pushed", repo: "setkernel-live", ts: T0 + 3588 };
+  const late = { t: "msg", kind: "github", agent: "Rigel", action: "merged", repo: "setkernel-live", ts: T0 + 3604 };
+  const latePulse = { t: "msg", kind: "claude", agent: "Rigel", ts: T0 + 3604 };
+  // the answer already holds the T-10 s batch (the Hub had it), not the T+5 s one
+  const answer = { ...recordReplay(emptyReplay(), { events: [early] }, T - 10_000), now: T };
+  let live = [];
+  live = keepLive(live, [early], T - 10_000);
+  live = keepLive(live, [late, latePulse], T + 5_000);
+  const merged = mergeReplay(answer, live, T + 6_000);
+  assert.equal(merged.work.filter((w) => w.ts === late.ts && w.action === "merged").length, 1, "the T+5 s action is there once");
+  assert.equal(merged.work.filter((w) => w.ts === early.ts && w.action === "pushed").length, 1, "the T-10 s action is not counted twice");
+  const minute = Math.floor(late.ts / 60);
+  const row = merged.pulses.find((r) => r[0] === minute);
+  assert.equal(row?.[1 + COLUMNS.findIndex(([a, k]) => a === "Rigel" && k === "claude")], 1, "the T+5 s pulse counted once");
+  assert.deepEqual(Object.keys(merged).sort(), ["pulses", "work"]);
+  // an answer with no `now` keeps the old behaviour: the answer alone, so nothing is counted twice
+  assert.deepEqual(mergeReplay({ pulses: answer.pulses, work: answer.work }, live, T + 6_000), { pulses: answer.pulses, work: answer.work });
+  // a bad answer is an empty buffer plus the live batches after it
+  assert.equal(mergeReplay({ now: T }, live, T + 6_000).work.length, 1);
+  // the kept batches are only the last LIVE_KEEP_MS
+  assert.deepEqual(keepLive(live, [], T + 10 * 60_000).map((b) => b.now), [T + 10 * 60_000]);
 });
 
 test("the Day demo: the busy day is the simulation at a quarter speed, and every event passes the allowlist", () => {
