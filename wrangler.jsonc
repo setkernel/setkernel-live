@@ -36,5 +36,10 @@
   // GITHUB_WEBHOOK_SECRET is a Worker secret, set by .github/workflows/deploy.yml from Infisical.
   // Every 5 minutes: has live.setkernel.com stopped getting updates? (Hub.watch; README, "When updates stop")
   "triggers": { "crons": ["*/5 * * * *"] },
-  "observability": { "enabled": true }
+  // Logs and traces also go to OpenObserve, through the account's two destinations (setkernel/hq hosts/docs/openobserve.md)
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "destinations": ["openobserve-logs"] },
+    "traces": { "enabled": true, "destinations": ["openobserve-traces"] }
+  }
 }
