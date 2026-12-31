@@ -13,8 +13,17 @@ keep_vars = true
 # 7 past the hour, clear of the top-of-hour rush
 crons = ["7 * * * *"]
 
+# Logs and traces also go to OpenObserve, through the account's two destinations (setkernel/hq hosts/docs/openobserve.md)
 [observability]
 enabled = true
+
+[observability.logs]
+enabled = true
+destinations = ["openobserve-logs"]
+
+[observability.traces]
+enabled = true
+destinations = ["openobserve-traces"]
 
 # The guard flags (guard:alert, guard:degrade, guard:refuse) and the last report. Every Worker that
 # reads the guard binds this same namespace as GUARD. It is the `sk-meter` namespace, owned by tofu in

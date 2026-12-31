@@ -23,8 +23,17 @@ routes = [
 [assets]
 directory = "public"
 
+# Logs and traces also go to OpenObserve, through the account's two destinations (setkernel/hq hosts/docs/openobserve.md)
 [observability]
 enabled = true
+
+[observability.logs]
+enabled = true
+destinations = ["openobserve-logs"]
+
+[observability.traces]
+enabled = true
+destinations = ["openobserve-traces"]
 
 # sk-meter's guard flags. The `sk-meter` namespace, owned by tofu in setkernel/setkernel-cloudflare
 # (output sk_meter_kv_namespace_id): bind it, never create it. sk-status only reads it.
